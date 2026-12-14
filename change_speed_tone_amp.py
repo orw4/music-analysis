@@ -7,6 +7,9 @@ amplitude scale.
 
 ``change_speed`` overlap-adds short, unresampled grains to change the duration
 while approximately preserving pitch.
+
+``change_amplitude`` applies ordered amplitude rules to whole recordings or
+selected amplitude, frequency, and time regions.
 """
 
 from __future__ import annotations
@@ -36,27 +39,108 @@ class AmplitudeMode(Enum):
     LOGARITHMIC = "logarithmic"
 
 
+class AmplitudeRangeUnit(Enum):
+    """Units used for amplitude-range boundaries."""
+
+    ABSOLUTE = "absolute"
+    PERCENT_OF_RECORDING_PEAK = "percent_of_recording_peak"
+
+
+class TimeUnit(Enum):
+    """Units used for time-range boundaries."""
+
+    SAMPLES = "samples"
+    SECONDS = "seconds"
+
+
 @dataclass(frozen=True)
 class AmplitudeRange:
-    """Amplitude interval with a transformation that overrides the global one."""
+    """Inclusive lower and exclusive upper amplitude bounds for a rule.
+
+    Parameters
+    ----------
+    minimum - float
+        Inclusive lower amplitude bound.
+    maximum - float
+        Exclusive upper amplitude bound.
+    unit - AmplitudeRangeUnit
+        Whether the bounds are absolute magnitudes or percentages of the
+        original recording's peak magnitude.
+    """
 
     minimum: float
     maximum: float
-    amount: float = 1.0
-    mode: AmplitudeMode = AmplitudeMode.LOGARITHMIC
-    function: AmplitudeFunction | None = None
+    unit: AmplitudeRangeUnit = AmplitudeRangeUnit.ABSOLUTE
 
 
 @dataclass(frozen=True)
-class FrequencyFilter:
-    """Frequency band and amplitude transformation for advanced processing."""
+class FrequencyRange:
+    """Lower and upper frequency bounds in Hz for a rule.
 
-    low_hz: float | None
-    high_hz: float | None
-    amount: float = 1.0
+    Parameters
+    ----------
+    low_hz - float
+        Inclusive lower frequency bound.
+    high_hz - float
+        Exclusive upper frequency bound.
+    """
+
+    low_hz: float
+    high_hz: float
+
+
+@dataclass(frozen=True)
+class TimeRange:
+    """Inclusive start and exclusive end for a rule's time condition.
+
+    Parameters
+    ----------
+    start - float
+        Inclusive start, in the selected unit.
+    end - float
+        Exclusive end, in the selected unit.
+    unit - TimeUnit
+        Whether the boundaries are sample indices or seconds.
+    """
+
+    start: float
+    end: float
+    unit: TimeUnit = TimeUnit.SAMPLES
+
+
+@dataclass(frozen=True)
+class AmplitudeRule:
+    """One amplitude transformation and its optional combined conditions.
+
+    Parameters
+    ----------
+    mode - AmplitudeMode
+        Built-in linear or logarithmic transformation.
+    amount - float
+        Gain for linear mode or positive curve strength for logarithmic mode.
+    custom_function - AmplitudeFunction | None
+        Optional function that receives and returns the signed sample array;
+        when supplied, it replaces the built-in transformation.
+    amplitude_range - AmplitudeRange | None
+        Optional amplitude condition measured on the current audio.
+    frequency_range - FrequencyRange | None
+        Optional frequency band to process or exclude.
+    time_range - TimeRange | None
+        Optional time interval to process.
+    exclude_frequency_range - bool
+        If true, process frequencies outside ``frequency_range``.
+    filter_window - WindowSpec
+        SciPy FIR-design window used when a frequency range is set.
+    """
+
     mode: AmplitudeMode = AmplitudeMode.LOGARITHMIC
-    window: WindowSpec = "hann"
-    function: AmplitudeFunction | None = None
+    amount: float = 1.0
+    custom_function: AmplitudeFunction | None = None
+    amplitude_range: AmplitudeRange | None = None
+    frequency_range: FrequencyRange | None = None
+    time_range: TimeRange | None = None
+    exclude_frequency_range: bool = False
+    filter_window: WindowSpec = "hann"
 
 
 def change_tone(
@@ -206,16 +290,12 @@ def change_speed(
 
 def change_amplitude(
     record: np.ndarray,
-    amount: float = 1.0,
-    mode: AmplitudeMode = AmplitudeMode.LOGARITHMIC,
-    custom_function: AmplitudeFunction | None = None,
-    amplitude_ranges: Sequence[AmplitudeRange] | None = None,
-    sample_rate: float | None = None,
+    rules: Sequence[AmplitudeRule] | None = None,
     filter_order: int = 129,
-    filters: Sequence[FrequencyFilter] | None = None,
+    sample_rate: float | None = None,
 ) -> np.ndarray:
     """
-    Modify audio amplitude while preserving the input duration and channels.
+    Apply ordered amplitude transformations to audio.
 
     Returns mono input as a 1D array and multichannel input as a 2D array with
     the same channel layout. The result uses floating-point samples.
@@ -223,81 +303,202 @@ def change_amplitude(
     Parameters
     ----------
     record - np.ndarray
-        Mono audio shaped ``(samples,)`` or multichannel audio shaped
-        ``(samples, channels)``.
-    amount - float
-        Linear gain in linear mode or positive curve strength in logarithmic
-        mode; ignored when ``custom_function`` is provided.
-    mode - AmplitudeMode
-        Selects linear gain or the default logarithmic amplitude curve.
-    custom_function - AmplitudeFunction | None
-        Optional function mapping an array of absolute sample amplitudes to a
-        same-shaped array of nonnegative amplitudes; it overrides ``mode`` and
-        ``amount``.
-    amplitude_ranges - Sequence[AmplitudeRange] | None
-        Optional non-overlapping amplitude intervals whose rules override the
-        global transformation. Each interval is ``[minimum, maximum)``.
-    sample_rate - float | None
-        Audio sample rate in Hz; required when ``filters`` are supplied.
+        Mono audio shaped (samples,) or multichannel audio shaped
+        (samples, channels).
+    rules - Sequence[AmplitudeRule] | None
+        Ordered transformation rules; None applies one default logarithmic
+        transformation to the whole recording, while an empty sequence leaves
+        the audio unchanged.
     filter_order - int
-        Odd number of FIR filter coefficients used for each frequency band.
-    filters - Sequence[FrequencyFilter] | None
-        Optional advanced frequency-band rules, applied after the global and
-        amplitude-range transformations. Each rule sets its own frequency
-        limits, filter window, and amplitude transformation.
+        Odd number of FIR filter coefficients used by frequency rules.
+    sample_rate - float | None
+        Sample rate in Hz, required for frequency rules and time ranges in
+        seconds.
 
     Returns
     -------
     np.ndarray
-        Floating-point audio with the input's shape and channel layout.
+        Floating-point audio with the input shape and channel layout.
 
     Notes
     -----
-    The logarithmic curve maps magnitude ``x`` to
-    ``log1p(amount * x) / log1p(amount)`` and restores the original sign. It
-    leaves silence and magnitude 1 unchanged. A custom function receives
-    nonnegative magnitudes; its output must have the same shape and contain
-    only finite, nonnegative values. Frequency filters use SciPy FIR filters
-    designed with each rule's selected window. Amplitude ranges are measured
-    from absolute input sample values after integer PCM normalization; floating
-    point inputs keep their original scale. The result is not clipped, so a
-    gain above 1 can produce values outside the usual audio range. Nonlinear
-    mappings can add frequency components, and overlapping frequency filters
-    can interact.
+    Each rule combines its conditions with logical AND. Rules run in list order,
+    and each rule sees the audio produced by the earlier rules. A rule with no
+    conditions applies to the whole recording. Amplitude bounds can be absolute
+    values or percentages of the original recording peak. Time ranges are
+    half-open: the start is included and the end is excluded. Frequency rules
+    use FIR filters designed with their selected window. The default rule is a
+    logarithmic curve with amount 1. It maps signed sample x to
+    sign(x) * log1p(abs(x)) / log(2). Custom functions receive the signed audio
+    array, not its absolute values, and must return a same-shaped finite real
+    array. Integer PCM input is normalized to floating point; float input keeps
+    its scale. Output is not clipped.
     """
     _validate_record(record)
-    _validate_amplitude_mode(mode)
-    _validate_amplitude_function(custom_function, "custom_function")
-    if custom_function is None:
-        _validate_amplitude_amount(amount, mode, "amount")
-    _validate_amplitude_ranges(amplitude_ranges)
-
     float_record = _convert_record_to_float(record)
     was_mono = float_record.ndim == 1
     channels = float_record[:, np.newaxis] if was_mono else float_record
-    result = _apply_amplitude_transform(
-        channels,
-        mode,
-        amount,
-        custom_function,
-        amplitude_ranges,
-    )
 
-    if filters:
-        _validate_frequency_filters(filters, sample_rate, filter_order)
-        result = _apply_frequency_filters(
-            channels,
+    if rules is None:
+        rules = (AmplitudeRule(),)
+    _validate_amplitude_rules(rules, len(channels), sample_rate, filter_order)
+
+    result = channels.copy()
+    recording_peak = float(np.max(np.abs(channels)))
+    for rule in rules:
+        result = _apply_amplitude_rule(
             result,
-            mode,
-            amount,
-            custom_function,
-            amplitude_ranges,
+            rule,
+            recording_peak,
             sample_rate,
             filter_order,
-            filters,
         )
 
     return result[:, 0] if was_mono else result
+
+
+def _validate_amplitude_rules(
+    rules: Sequence[AmplitudeRule],
+    sample_count: int,
+    sample_rate: float | None,
+    filter_order: int,
+) -> None:
+    """Validate rules and the sample-rate-dependent conditions they use.
+
+    Parameters
+    ----------
+    rules - Sequence[AmplitudeRule]
+        Ordered transformations to validate.
+    sample_count - int
+        Number of samples in the recording.
+    sample_rate - float | None
+        Sample rate required for frequency or seconds-based conditions.
+    filter_order - int
+        Odd FIR coefficient count used for frequency conditions.
+
+    Returns
+    -------
+    None
+        No value is returned; invalid rules raise an exception.
+    """
+    if not isinstance(rules, Sequence) or isinstance(rules, (str, bytes)):
+        raise TypeError("rules must be a sequence of AmplitudeRule values")
+    if any(not isinstance(rule, AmplitudeRule) for rule in rules):
+        raise TypeError("each rule must be an AmplitudeRule")
+
+    if sample_rate is not None and (
+        not _is_finite_real(sample_rate) or sample_rate <= 0
+    ):
+        raise ValueError("sample_rate must be finite and greater than 0")
+
+    has_frequency_rule = False
+    needs_sample_rate = False
+    for rule in rules:
+        _validate_amplitude_mode(rule.mode)
+        _validate_amplitude_function(rule.custom_function, "AmplitudeRule.custom_function")
+        if rule.custom_function is None:
+            _validate_amplitude_amount(rule.amount, rule.mode, "AmplitudeRule.amount")
+        if not isinstance(rule.exclude_frequency_range, (bool, np.bool_)):
+            raise TypeError("exclude_frequency_range must be a bool")
+
+        if rule.amplitude_range is not None:
+            amplitude_range = rule.amplitude_range
+            if not isinstance(amplitude_range, AmplitudeRange):
+                raise TypeError("amplitude_range must be an AmplitudeRange or None")
+            if not _is_finite_real(amplitude_range.minimum) or not _is_finite_real(
+                amplitude_range.maximum
+            ):
+                raise ValueError("amplitude range boundaries must be finite numbers")
+            if amplitude_range.maximum <= amplitude_range.minimum:
+                raise ValueError("amplitude range maximum must exceed its minimum")
+            if not isinstance(amplitude_range.unit, AmplitudeRangeUnit):
+                raise TypeError("amplitude range unit must be an AmplitudeRangeUnit")
+            if amplitude_range.unit is AmplitudeRangeUnit.ABSOLUTE:
+                if amplitude_range.minimum < 0:
+                    raise ValueError("absolute amplitude range minimum must be nonnegative")
+            elif (
+                amplitude_range.minimum < 0
+                or amplitude_range.maximum > 100
+            ):
+                raise ValueError("percentage amplitude bounds must be between 0 and 100")
+
+        if rule.frequency_range is not None:
+            frequency_range = rule.frequency_range
+            if not isinstance(frequency_range, FrequencyRange):
+                raise TypeError("frequency_range must be a FrequencyRange or None")
+            if (
+                not _is_finite_real(frequency_range.low_hz)
+                or not _is_finite_real(frequency_range.high_hz)
+            ):
+                raise ValueError("frequency bounds must be finite numbers")
+            if (
+                frequency_range.low_hz < 0
+                or frequency_range.high_hz <= frequency_range.low_hz
+            ):
+                raise ValueError("frequency range must satisfy 0 <= low_hz < high_hz")
+            has_frequency_rule = True
+            needs_sample_rate = True
+        elif rule.exclude_frequency_range:
+            raise ValueError(
+                "exclude_frequency_range requires a frequency_range",
+            )
+
+        if rule.time_range is not None:
+            time_range = rule.time_range
+            if not isinstance(time_range, TimeRange):
+                raise TypeError("time_range must be a TimeRange or None")
+            if not isinstance(time_range.unit, TimeUnit):
+                raise TypeError("time range unit must be a TimeUnit")
+            if not _is_finite_real(time_range.start) or not _is_finite_real(
+                time_range.end
+            ):
+                raise ValueError("time range boundaries must be finite numbers")
+            if time_range.start < 0 or time_range.end <= time_range.start:
+                raise ValueError("time range must start at or after 0 and have positive length")
+            if time_range.unit is TimeUnit.SAMPLES:
+                if not float(time_range.start).is_integer() or not float(time_range.end).is_integer():
+                    raise ValueError("sample-based time range boundaries must be integers")
+                if time_range.end > sample_count:
+                    raise ValueError("sample-based time range must be within the recording")
+            else:
+                needs_sample_rate = True
+                if sample_rate is not None:
+                    if time_range.end > sample_count / sample_rate:
+                        raise ValueError(
+                            "seconds-based time range must be within the recording",
+                        )
+                    if round(time_range.start * sample_rate) >= round(
+                        time_range.end * sample_rate
+                    ):
+                        raise ValueError(
+                            "seconds-based time range must include at least one sample",
+                        )
+
+    if needs_sample_rate and sample_rate is None:
+        raise ValueError(
+            "sample_rate is required for frequency rules and time ranges in seconds",
+        )
+    if has_frequency_rule:
+        if isinstance(filter_order, (bool, np.bool_)) or not isinstance(
+            filter_order, (int, np.integer)
+        ):
+            raise TypeError("filter_order must be an odd integer")
+        if filter_order < 3 or filter_order % 2 == 0:
+            raise ValueError("filter_order must be an odd integer of at least 3")
+        nyquist = float(sample_rate) / 2.0
+        for rule in rules:
+            if rule.frequency_range is None:
+                continue
+            low_hz, high_hz = (
+                rule.frequency_range.low_hz,
+                rule.frequency_range.high_hz,
+            )
+            if high_hz > nyquist:
+                raise ValueError("frequency range must not exceed the Nyquist frequency")
+            if low_hz == 0 and high_hz == nyquist:
+                continue
+            if not isinstance(rule.filter_window, (str, tuple, np.ndarray)):
+                raise TypeError("filter_window must be a SciPy window name, tuple, or array")
 
 
 def _validate_amplitude_mode(mode: AmplitudeMode) -> None:
@@ -375,196 +576,8 @@ def _validate_amplitude_function(
         raise TypeError(f"{parameter_name} must be callable or None")
 
 
-def _validate_amplitude_ranges(
-    amplitude_ranges: Sequence[AmplitudeRange] | None,
-) -> None:
-    """Validate amplitude intervals and ensure that they do not overlap.
-
-    Parameters
-    ----------
-    amplitude_ranges - tuple[AmplitudeRange, ...] | None
-        Optional amplitude-specific transformation rules.
-
-    Returns
-    -------
-    None
-        No value is returned; invalid or overlapping rules raise an exception.
-    """
-    if amplitude_ranges is None:
-        return
-    if not isinstance(amplitude_ranges, Sequence) or isinstance(
-        amplitude_ranges, (str, bytes),
-    ):
-        raise TypeError("amplitude_ranges must be a sequence of AmplitudeRange values")
-    if any(not isinstance(rule, AmplitudeRange) for rule in amplitude_ranges):
-        raise TypeError("each amplitude range must be an AmplitudeRange")
-
-    for rule in amplitude_ranges:
-        if not _is_finite_real(rule.minimum) or not _is_finite_real(rule.maximum):
-            raise ValueError("amplitude range boundaries must be finite numbers")
-        if rule.minimum < 0 or rule.maximum <= rule.minimum:
-            raise ValueError(
-                "amplitude ranges must have minimum >= 0 and maximum > minimum",
-            )
-        _validate_amplitude_mode(rule.mode)
-        _validate_amplitude_function(rule.function, "AmplitudeRange.function")
-        if rule.function is None:
-            _validate_amplitude_amount(rule.amount, rule.mode, "AmplitudeRange.amount")
-
-    sorted_ranges = sorted(amplitude_ranges, key=lambda rule: rule.minimum)
-    previous_maximum = -np.inf
-    for rule in sorted_ranges:
-        if rule.minimum < previous_maximum:
-            raise ValueError("amplitude_ranges must not overlap")
-        previous_maximum = rule.maximum
-
-
-def _apply_amplitude_transform(
-    samples: np.ndarray,
-    mode: AmplitudeMode,
-    amount: float,
-    function: AmplitudeFunction | None,
-    amplitude_ranges: Sequence[AmplitudeRange] | None,
-) -> np.ndarray:
-    """
-    Apply a built-in or custom amplitude mapping and optional range rules.
-
-    Parameters
-    ----------
-    samples - np.ndarray
-        Audio samples whose magnitudes will be transformed.
-    mode - AmplitudeMode
-        Built-in transformation used outside amplitude ranges.
-    amount - float
-        Gain or logarithmic curve strength used outside amplitude ranges.
-    function - AmplitudeFunction | None
-        Optional custom transformation used outside amplitude ranges.
-    amplitude_ranges - Sequence[AmplitudeRange] | None
-        Rules that override the global mapping for selected magnitudes.
-
-    Returns
-    -------
-    np.ndarray
-        Transformed samples with the input shape and signs.
-    """
-    magnitudes = np.abs(samples)
-    transformed = _map_amplitude(magnitudes, mode, amount, function).copy()
-
-    if amplitude_ranges is not None:
-        for rule in amplitude_ranges:
-            selected = (magnitudes >= rule.minimum) & (magnitudes < rule.maximum)
-            if np.any(selected):
-                transformed[selected] = _map_amplitude(
-                    magnitudes[selected],
-                    rule.mode,
-                    rule.amount,
-                    rule.function,
-                )
-
-    return np.copysign(transformed, samples)
-
-
-def _map_amplitude(
-    magnitude: np.ndarray,
-    mode: AmplitudeMode,
-    amount: float,
-    function: AmplitudeFunction | None,
-) -> np.ndarray:
-    """
-    Map nonnegative magnitudes and validate a custom function's result.
-
-    Parameters
-    ----------
-    magnitude - np.ndarray
-        Nonnegative sample magnitudes.
-    mode - AmplitudeMode
-        Built-in linear or logarithmic mapping.
-    amount - float
-        Gain or curve strength for the selected mode.
-    function - AmplitudeFunction | None
-        Optional custom mapping, which overrides the built-in mode.
-
-    Returns
-    -------
-    np.ndarray
-        Mapped, nonnegative magnitudes with the input shape.
-    """
-    if function is not None:
-        mapped = np.asarray(function(magnitude))
-        if mapped.shape != magnitude.shape:
-            raise ValueError("custom amplitude functions must preserve array shape")
-        if mapped.dtype.kind not in "iuf" or not np.all(np.isfinite(mapped)):
-            raise ValueError("custom amplitude functions must return finite real values")
-        if np.any(mapped < 0):
-            raise ValueError("custom amplitude functions must return nonnegative values")
-        return mapped.astype(magnitude.dtype, copy=False)
-
-    if mode is AmplitudeMode.LINEAR:
-        return magnitude * float(amount)
-    return np.log1p(float(amount) * magnitude) / np.log1p(float(amount))
-
-
-def _validate_frequency_filters(
-    filters: Sequence[FrequencyFilter],
-    sample_rate: float | None,
-    filter_order: int,
-) -> None:
-    """Validate frequency-band rules and their sample-rate-dependent settings.
-
-    Parameters
-    ----------
-    filters - tuple[FrequencyFilter, ...]
-        Frequency-band modifications to validate.
-    sample_rate - float | None
-        Sample rate in Hz, required when filters are present.
-    filter_order - int
-        Odd FIR coefficient count of at least 3.
-
-    Returns
-    -------
-    None
-        No value is returned; invalid filter settings raise an exception.
-    """
-    if not isinstance(filters, Sequence) or isinstance(filters, (str, bytes)):
-        raise TypeError("filters must be a sequence of FrequencyFilter values")
-    if not filters:
-        return
-    if not _is_finite_real(sample_rate) or sample_rate <= 0:
-        raise ValueError("sample_rate must be finite and greater than 0 when filters are used")
-    if isinstance(filter_order, (bool, np.bool_)) or not isinstance(
-        filter_order, (int, np.integer),
-    ):
-        raise TypeError("filter_order must be an odd integer")
-    if filter_order < 3 or filter_order % 2 == 0:
-        raise ValueError("filter_order must be an odd integer of at least 3")
-
-    nyquist = float(sample_rate) / 2.0
-    for rule in filters:
-        if not isinstance(rule, FrequencyFilter):
-            raise TypeError("each filter must be a FrequencyFilter")
-        if rule.low_hz is None and rule.high_hz is None:
-            raise ValueError("a frequency filter must set low_hz, high_hz, or both")
-        if rule.low_hz is not None and not _is_finite_real(rule.low_hz):
-            raise ValueError("filter low_hz must be a finite number or None")
-        if rule.high_hz is not None and not _is_finite_real(rule.high_hz):
-            raise ValueError("filter high_hz must be a finite number or None")
-        low = 0.0 if rule.low_hz is None else float(rule.low_hz)
-        high = nyquist if rule.high_hz is None else float(rule.high_hz)
-        if low < 0 or high <= low or high > nyquist:
-            raise ValueError("filter frequencies must satisfy 0 <= low < high <= Nyquist")
-        if low == 0 and high == nyquist:
-            raise ValueError("a frequency filter must select less than the full frequency range")
-        if rule.high_hz is not None and high == nyquist:
-            raise ValueError("high_hz must be below Nyquist; use None for the Nyquist limit")
-        _validate_amplitude_mode(rule.mode)
-        _validate_amplitude_function(rule.function, "FrequencyFilter.function")
-        if rule.function is None:
-            _validate_amplitude_amount(rule.amount, rule.mode, "FrequencyFilter.amount")
-
-
 def _is_finite_real(value: object) -> bool:
-    """
-    Check whether a value is a finite, non-boolean real number.
+    """Check whether a value is a finite, non-boolean real number.
 
     Parameters
     ----------
@@ -583,97 +596,259 @@ def _is_finite_real(value: object) -> bool:
     )
 
 
-def _apply_frequency_filters(
-    record: np.ndarray,
-    base_result: np.ndarray,
-    mode: AmplitudeMode,
-    amount: float,
-    custom_function: AmplitudeFunction | None,
-    amplitude_ranges: Sequence[AmplitudeRange] | None,
-    sample_rate: float,
+def _apply_amplitude_rule(
+    samples: np.ndarray,
+    rule: AmplitudeRule,
+    recording_peak: float,
+    sample_rate: float | None,
     filter_order: int,
-    filters: Sequence[FrequencyFilter],
 ) -> np.ndarray:
-    """
-    Replace the global transformation within each selected frequency band.
+    """Apply one rule to the current audio and return the updated audio.
 
     Parameters
     ----------
-    record - np.ndarray
-        Floating-point audio shaped ``(samples, channels)``.
-    base_result - np.ndarray
-        Result after the global amplitude and amplitude-range transformations.
-    mode - AmplitudeMode
-        Global built-in transformation.
-    amount - float
-        Global gain or logarithmic curve strength.
-    custom_function - AmplitudeFunction | None
-        Optional global custom amplitude mapping.
-    amplitude_ranges - Sequence[AmplitudeRange] | None
-        Global amplitude-specific overrides.
-    sample_rate - float
-        Audio sample rate in Hz.
+    samples - np.ndarray
+        Current floating-point audio shaped (samples, channels).
+    rule - AmplitudeRule
+        Transformation and optional conditions to apply.
+    recording_peak - float
+        Maximum absolute input amplitude before any rules are applied.
+    sample_rate - float | None
+        Sample rate needed for frequency and seconds-based conditions.
     filter_order - int
-        Number of coefficients in each FIR filter.
-    filters - Sequence[FrequencyFilter]
-        Frequency bands and their transformation rules.
+        Number of FIR coefficients used to isolate a frequency range.
 
     Returns
     -------
     np.ndarray
-        Audio with the frequency-band transformations applied.
+        Audio after applying this rule.
+    """
+    mask = np.ones(samples.shape, dtype=bool)
+    magnitudes = np.abs(samples)
+
+    if rule.amplitude_range is not None:
+        amplitude_range = rule.amplitude_range
+        if amplitude_range.unit is AmplitudeRangeUnit.PERCENT_OF_RECORDING_PEAK:
+            percentages = (
+                np.zeros_like(magnitudes)
+                if recording_peak == 0
+                else magnitudes * (100.0 / recording_peak)
+            )
+            mask &= (percentages >= amplitude_range.minimum) & (
+                percentages < amplitude_range.maximum
+            )
+        else:
+            lower = amplitude_range.minimum
+            upper = amplitude_range.maximum
+            mask &= (magnitudes >= lower) & (magnitudes < upper)
+
+    if rule.time_range is not None:
+        time_range = rule.time_range
+        if time_range.unit is TimeUnit.SECONDS:
+            start = round(time_range.start * float(sample_rate))
+            end = round(time_range.end * float(sample_rate))
+        else:
+            start, end = int(time_range.start), int(time_range.end)
+        time_mask = np.zeros(len(samples), dtype=bool)
+        time_mask[start:end] = True
+        mask &= time_mask[:, np.newaxis]
+
+    if rule.frequency_range is None:
+        transformed = _transform_rule(samples, rule)
+        result = samples.copy()
+        result[mask] = transformed[mask]
+        return result
+
+    if (
+        rule.exclude_frequency_range
+        and rule.frequency_range.low_hz == 0
+        and rule.frequency_range.high_hz == float(sample_rate) / 2.0
+    ):
+        return samples.copy()
+
+    band = _filter_frequency_range(
+        samples,
+        rule.frequency_range,
+        rule.exclude_frequency_range,
+        float(sample_rate),
+        filter_order,
+        rule.filter_window,
+    )
+    transformed_band = _transform_rule(band, rule)
+    result = samples.copy()
+    result[mask] += (transformed_band - band)[mask]
+    return result
+
+
+def _transform_rule(samples: np.ndarray, rule: AmplitudeRule) -> np.ndarray:
+    """Apply one built-in or custom amplitude mapping to an array.
+
+    Parameters
+    ----------
+    samples - np.ndarray
+        Signed audio array to transform.
+    rule - AmplitudeRule
+        Selects a built-in mapping or custom function.
+
+    Returns
+    -------
+    np.ndarray
+        Transformed samples with the same shape.
+    """
+    if rule.custom_function is not None:
+        transformed = np.asarray(rule.custom_function(samples.copy()))
+        if transformed.shape != samples.shape:
+            raise ValueError("custom_function must return an array with the input shape")
+        if transformed.dtype.kind not in "iuf" or not np.all(np.isfinite(transformed)):
+            raise ValueError("custom_function must return finite real sample values")
+        return transformed.astype(samples.dtype, copy=False)
+
+    if rule.mode is AmplitudeMode.LINEAR:
+        return samples * float(rule.amount)
+    magnitude = np.abs(samples)
+    transformed_magnitude = np.log1p(float(rule.amount) * magnitude) / np.log1p(
+        float(rule.amount),
+    )
+    return np.copysign(transformed_magnitude, samples)
+
+
+def _filter_frequency_range(
+    samples: np.ndarray,
+    frequency_range: FrequencyRange,
+    exclude_frequency_range: bool,
+    sample_rate: float,
+    filter_order: int,
+    window: WindowSpec,
+) -> np.ndarray:
+    """Extract a frequency band or its complement using an FIR filter.
+
+    Parameters
+    ----------
+    samples - np.ndarray
+        Audio shaped (samples, channels).
+    frequency_range - FrequencyRange
+        Lower and upper frequency bounds in Hz.
+    exclude_frequency_range - bool
+        Whether to extract frequencies outside the selected range.
+    sample_rate - float
+        Audio sample rate in Hz.
+    filter_order - int
+        Odd number of FIR coefficients.
+    window - WindowSpec
+        SciPy window used to design the FIR filter.
+
+    Returns
+    -------
+    np.ndarray
+        Filtered audio shaped like the input.
     """
     try:
         from scipy.signal import fftconvolve, firwin
     except ImportError as exc:
-        raise ImportError("Frequency-band amplitude changes require SciPy") from exc
+        raise ImportError("Frequency rules require the 'scipy' package") from exc
 
-    result = base_result.copy()
-    for rule in filters:
-        low = 0.0 if rule.low_hz is None else float(rule.low_hz)
-        high = float(sample_rate) / 2.0 if rule.high_hz is None else float(rule.high_hz)
-        if rule.low_hz is None or low == 0:
-            cutoff = high
-            pass_zero: bool | str = True
-        elif rule.high_hz is None:
-            cutoff = low
-            pass_zero = False
-        else:
-            cutoff = [low, high]
-            pass_zero = "bandpass"
+    nyquist = sample_rate / 2.0
+    low_hz, high_hz = frequency_range.low_hz, frequency_range.high_hz
+    if low_hz == 0 and high_hz == nyquist:
+        return np.zeros_like(samples) if exclude_frequency_range else samples.copy()
 
-        try:
-            coefficients = firwin(
-                filter_order,
-                cutoff,
-                window=rule.window,
-                pass_zero=pass_zero,
-                fs=sample_rate,
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid frequency filter window or cutoffs: {rule!r}") from exc
+    components = []
+    if exclude_frequency_range:
+        if low_hz > 0:
+            components.append((low_hz, True))
+        if high_hz < nyquist:
+            components.append((high_hz, False))
+    elif low_hz == 0:
+        components.append((high_hz, True))
+    elif high_hz == nyquist:
+        components.append((low_hz, False))
+    else:
+        coefficients = _design_fir(filter_order, [low_hz, high_hz], "bandpass", window, sample_rate, firwin)
+        return _convolve_channels(samples, coefficients, fftconvolve)
 
-        band = np.column_stack(
-            [fftconvolve(record[:, channel], coefficients, mode="same")
-             for channel in range(record.shape[1])]
+    filtered = np.zeros_like(samples)
+    for cutoff, pass_zero in components:
+        coefficients = _design_fir(
+            filter_order,
+            cutoff,
+            pass_zero,
+            window,
+            sample_rate,
+            firwin,
         )
-        global_band = _apply_amplitude_transform(
-            band,
-            mode,
-            amount,
-            custom_function,
-            amplitude_ranges,
-        )
-        filtered_band = _apply_amplitude_transform(
-            band,
-            rule.mode,
-            rule.amount,
-            rule.function,
-            None,
-        )
-        result += filtered_band - global_band
-    return result
+        filtered += _convolve_channels(samples, coefficients, fftconvolve)
+    return filtered
 
+
+def _design_fir(
+    filter_order: int,
+    cutoff: float | list[float],
+    pass_zero: bool | str,
+    window: WindowSpec,
+    sample_rate: float,
+    firwin: Callable,
+) -> np.ndarray:
+    """Design FIR coefficients for one frequency region.
+
+    Parameters
+    ----------
+    filter_order - int
+        Number of FIR coefficients.
+    cutoff - float | list[float]
+        Filter cutoff frequency or pair of band edges.
+    pass_zero - bool | str
+        FIR pass-band configuration.
+    window - WindowSpec
+        Window used to design the filter.
+    sample_rate - float
+        Audio sample rate in Hz.
+    firwin - Callable
+        SciPy FIR design function.
+
+    Returns
+    -------
+    np.ndarray
+        FIR filter coefficients.
+    """
+    try:
+        return firwin(
+            filter_order,
+            cutoff,
+            window=window,
+            pass_zero=pass_zero,
+            fs=sample_rate,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid frequency range or filter window") from exc
+
+
+def _convolve_channels(
+    samples: np.ndarray,
+    coefficients: np.ndarray,
+    fftconvolve: Callable,
+) -> np.ndarray:
+    """Convolve each audio channel with the same FIR filter.
+
+    Parameters
+    ----------
+    samples - np.ndarray
+        Audio shaped (samples, channels).
+    coefficients - np.ndarray
+        FIR filter coefficients.
+    fftconvolve - Callable
+        SciPy convolution function.
+
+    Returns
+    -------
+    np.ndarray
+        Filtered audio shaped like the input.
+    """
+    return np.column_stack(
+        [
+            fftconvolve(samples[:, channel], coefficients, mode="same")
+            for channel in range(samples.shape[1])
+        ]
+    )
 
 def _validate_speed_multiplier(speed_multiplier: float) -> float:
     """Validate and convert a playback speed multiplier.
