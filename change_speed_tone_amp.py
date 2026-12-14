@@ -70,6 +70,8 @@ def change_tone(
     -----
     By default, ``tone_value_change`` is 0 and ``tone_mode`` is
     ``ToneMode.HALF_TONES_NUMBER``, so the pitch is unchanged.
+    When the effective multiplier is above 1, it cannot exceed the recording's
+    sample count divided by ``window_size``.
     In multiplier mode, values above 1 raise pitch and values below 1 lower
     it; for example, 2.0 is one octave up. A half-tone number of 12 is one
     octave up, -12 is one octave down, and 0 leaves pitch unchanged.
@@ -80,6 +82,8 @@ def change_tone(
     _validate_record(record)
     multiplier = _convert_tone_value_to_multiplier(tone_value_change, tone_mode)
     _validate_window_settings(window_size, overlap)
+    if multiplier > 1:
+        _validate_compression_limit(multiplier, len(record), window_size)
 
     float_record = _convert_record_to_float(record)
     was_mono = float_record.ndim == 1
@@ -140,11 +144,15 @@ def change_speed(
     the input by ``speed_multiplier`` times the output hop, then overlap-adds
     each grain at a fixed output hop. This keeps the pitch within each grain
     unchanged, though overlaps can produce audible artifacts, especially when
-    slowing down. Named windows require SciPy.
+    slowing down. When ``speed_multiplier`` is above 1, it cannot exceed the
+    recording's sample count divided by ``window_size``. Named windows require
+    SciPy.
     """
     _validate_record(record)
     speed = _validate_speed_multiplier(speed_multiplier)
     _validate_window_settings(window_size, overlap)
+    if speed > 1:
+        _validate_compression_limit(speed, len(record), window_size)
 
     float_record = _convert_record_to_float(record)
     was_mono = float_record.ndim == 1
@@ -185,6 +193,35 @@ def _validate_speed_multiplier(speed_multiplier: float) -> float:
     if not np.isfinite(speed) or speed <= 0:
         raise ValueError("speed_multiplier must be finite and greater than 0")
     return speed
+
+
+def _validate_compression_limit(
+    compression_factor: float,
+    sample_count: int,
+    window_size: int,
+) -> None:
+    """Ensure compression leaves at least one window of output samples.
+
+    Parameters
+    ----------
+    compression_factor - float
+        Factor by which the output sample count is reduced.
+    sample_count - int
+        Number of samples in the input recording.
+    window_size - int
+        Minimum output sample count, measured in samples.
+
+    Returns
+    -------
+    None
+        No value is returned; an excessive factor raises an exception.
+    """
+    maximum_factor = sample_count / window_size
+    if compression_factor > maximum_factor:
+        raise ValueError(
+            "compression factor must be no greater than the recording's "
+            "sample count divided by window_size",
+        )
 
 
 def _overlap_add_time_scaled_grains(

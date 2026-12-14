@@ -13,19 +13,23 @@ violin_new_path = (
     r"C:\Users\or\Projects\music processing\test recordings\tone, speed, "
     r"amp "
     r"changes"
-    r"\speed_4_half_tones_violin_John_Harrison_with_the_Wichita_State_University_Chamber_Players_"
-    r"-_05_-_Summer_Mvt_2_Adagio.mp3")
+    r"\tone_4_half_tones_violin_John_Harrison_with_the_Wichita_State_University_Chamber_Players_"
+    r"-_05_-_Summer_Mvt_2_Adagio.mp3"
+)
+guitar_new_path = (r"C:\Users\or\Projects\music processing\test "
+                   r"recordings\tone, speed, "
+                   r"amp changes\speed_0_5_guitar_asturias_00430638.mp3")
 
 if __name__ == '__main__':
     print("start")
 
-    record_violin = read(violin_path)
-    violin_changed = change_tone(record_violin, 4, tone_mode=ToneMode.HALF_TONES_NUMBER)
-    fig, ax=plt.subplots(1,2, sharex=True, sharey=True)
-    ax[0].specgram(record_violin, NFFT=1024, Fs=44100)
-    ax[1].specgram(violin_changed, NFFT=1024, Fs=44100)
+    record_guitar = read(guitar_path)
+    guitar_changed = change_speed(record_guitar, 0.5)
+    fig, ax = plt.subplots(1, 2, sharex=True, sharey=True)
+    ax[0].specgram(record_guitar, NFFT=1024, Fs=44100)
+    ax[1].specgram(guitar_changed, NFFT=1024, Fs=44100)
     plt.show()
 
-    write(violin_changed, filepath=violin_new_path)
+    write(guitar_changed, filepath=guitar_new_path)
 
     print("end")
