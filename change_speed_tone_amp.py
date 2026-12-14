@@ -11,6 +11,8 @@ while approximately preserving pitch.
 
 from __future__ import annotations
 
+import math
+from enum import Enum
 from typing import TypeAlias
 
 import numpy as np
@@ -18,9 +20,17 @@ import numpy as np
 WindowSpec: TypeAlias = str | tuple | np.ndarray
 
 
+class ToneMode(Enum):
+    """Choose how ``tone_value_change`` is interpreted by ``change_tone``."""
+
+    MULTIPLIER = "multiplier"
+    HALF_TONES_NUMBER = "half_tones_number"
+
+
 def change_tone(
     record: np.ndarray,
-    tone_multiplier: float,
+    tone_value_change: float = 0,
+    tone_mode: ToneMode = ToneMode.HALF_TONES_NUMBER,
     window_size: int = 2048,
     window: WindowSpec = "hann",
     overlap: float = 0.75,
@@ -36,8 +46,14 @@ def change_tone(
     record - np.ndarray
         Mono audio shaped ``(samples,)`` or multichannel audio shaped ``(samples,
         channels)``.
-    tone_multiplier - float
-        Pitch multiplier; values above 1 raise pitch and values below 1 lower it (2.0 is one octave up).
+    tone_value_change - float
+        Value interpreted according to ``tone_mode``; it must be positive in
+        multiplier mode and may be negative in half-tone mode if its
+        conversion produces a representable multiplier.
+    tone_mode - ToneMode
+        ``ToneMode.MULTIPLIER`` uses ``tone_value_change`` directly;
+        ``ToneMode.HALF_TONES_NUMBER`` converts it to
+        ``2 ** (tone_value_change / 12)``.
     window_size - int
         Number of samples in each processing window.
     window - WindowSpec
@@ -52,12 +68,17 @@ def change_tone(
 
     Notes
     -----
+    By default, ``tone_value_change`` is 0 and ``tone_mode`` is
+    ``ToneMode.HALF_TONES_NUMBER``, so the pitch is unchanged.
+    In multiplier mode, values above 1 raise pitch and values below 1 lower
+    it; for example, 2.0 is one octave up. A half-tone number of 12 is one
+    octave up, -12 is one octave down, and 0 leaves pitch unchanged.
     The function Fourier-resamples each windowed grain and overlap-adds the
     grains. Fourier resampling assumes each grain is periodic, which can affect
     grain edges. Defaults are a 2048-sample Hann window and 75% overlap.
     """
     _validate_record(record)
-    multiplier = _validate_tone_multiplier(tone_multiplier)
+    multiplier = _convert_tone_value_to_multiplier(tone_value_change, tone_mode)
     _validate_window_settings(window_size, overlap)
 
     float_record = _convert_record_to_float(record)
@@ -79,7 +100,7 @@ def change_tone(
 
 def change_speed(
     record: np.ndarray,
-    speed_multiplier: float,
+    speed_multiplier: float = 1,
     window_size: int = 2048,
     window: WindowSpec = "hann",
     overlap: float = 0.75,
@@ -93,7 +114,7 @@ def change_speed(
     Parameters
     ----------
     record - np.ndarray
-        Mono audio shaped ``(samples)`` or multichannel audio shaped
+        Mono audio shaped ``(samples,)`` or multichannel audio shaped
         ``(samples, channels)``.
     speed_multiplier - float
         Playback speed multiplier; values above 1 speed up and shorten the
@@ -248,26 +269,47 @@ def _validate_record(record: np.ndarray) -> None:
         raise ValueError("record must contain only finite samples")
 
 
-def _validate_tone_multiplier(tone_multiplier: float) -> float:
-    """Validate and convert a pitch multiplier.
+def _convert_tone_value_to_multiplier(
+    tone_value_change: float,
+    tone_mode: ToneMode,
+) -> float:
+    """Validate a tone value and convert it to a positive multiplier.
 
     Parameters
     ----------
-    tone_multiplier - float
-        Positive finite factor for changing pitch.
+    tone_value_change - float
+        Finite multiplier or half-tone number.
+    tone_mode - ToneMode
+        Selects multiplier or half-tone-number interpretation.
 
     Returns
     -------
     float
-        The validated multiplier as a Python float.
+        Positive finite pitch multiplier.
     """
-    if isinstance(tone_multiplier, (bool, np.bool_)) or not isinstance(
-            tone_multiplier, (int, float, np.integer, np.floating),
+    if not isinstance(tone_mode, ToneMode):
+        raise TypeError("tone_mode must be a ToneMode enum value")
+    if isinstance(tone_value_change, (bool, np.bool_)) or not isinstance(
+        tone_value_change, (int, float, np.integer, np.floating),
     ):
-        raise TypeError("tone_multiplier must be a real number")
-    multiplier = float(tone_multiplier)
-    if not np.isfinite(multiplier) or multiplier <= 0:
-        raise ValueError("tone_multiplier must be finite and greater than 0")
+        raise TypeError("tone_value_change must be a real number")
+    value = float(tone_value_change)
+    if not np.isfinite(value):
+        raise ValueError("tone_value_change must be finite")
+
+    if tone_mode is ToneMode.MULTIPLIER:
+        multiplier = value
+        if multiplier <= 0:
+            raise ValueError(
+                "tone_value_change must be greater than 0 in multiplier mode",
+            )
+    else:
+        try:
+            multiplier = math.pow(2.0, value / 12.0)
+        except OverflowError as exc:
+            raise ValueError("half-tone number is too large to represent") from exc
+        if multiplier == 0:
+            raise ValueError("half-tone number is too small to represent")
     return multiplier
 
 

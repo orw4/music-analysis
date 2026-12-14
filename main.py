@@ -13,14 +13,14 @@ violin_new_path = (
     r"C:\Users\or\Projects\music processing\test recordings\tone, speed, "
     r"amp "
     r"changes"
-    r"\speed_2_violin_John_Harrison_with_the_Wichita_State_University_Chamber_Players_"
+    r"\speed_4_half_tones_violin_John_Harrison_with_the_Wichita_State_University_Chamber_Players_"
     r"-_05_-_Summer_Mvt_2_Adagio.mp3")
 
 if __name__ == '__main__':
     print("start")
 
     record_violin = read(violin_path)
-    violin_changed = change_speed(record_violin, 2)
+    violin_changed = change_tone(record_violin, 4, tone_mode=ToneMode.HALF_TONES_NUMBER)
     fig, ax=plt.subplots(1,2, sharex=True, sharey=True)
     ax[0].specgram(record_violin, NFFT=1024, Fs=44100)
     ax[1].specgram(violin_changed, NFFT=1024, Fs=44100)
