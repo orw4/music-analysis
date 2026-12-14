@@ -4,6 +4,9 @@
 the recording's duration fixed while changing pitch. Integer PCM input is
 converted to normalized floating point; floating point input keeps its
 amplitude scale.
+
+``change_speed`` uses waveform-similarity overlap-add (WSOLA) to change the
+duration while approximately preserving pitch.
 """
 
 from __future__ import annotations
@@ -57,6 +60,182 @@ def change_tone(
         hop_size,
     )
     return shifted[:, 0] if was_mono else shifted
+
+
+def change_speed(
+    record: np.ndarray,
+    speed_multiplier: float,
+    window_size: int = 2048,
+    window: WindowSpec = "hann",
+    overlap: float = 0.75,
+    search_size: int | None = None,
+) -> np.ndarray:
+    """Change playback speed while approximately preserving pitch.
+
+    ``speed_multiplier`` above 1 makes the recording faster and shorter; a
+    value between 0 and 1 makes it slower and longer. For example, 2.0 aims
+    for half the input sample count, while 0.5 aims for twice the count.
+    The returned array is floating point. Mono input stays 1D; multichannel
+    input has shape ``(samples, channels)`` and retains its channel layout.
+
+    This uses WSOLA: it copies grains without resampling them, searches near
+    each expected input position for a grain that best matches the existing
+    overlap, then window-adds the grains. This reduces abrupt waveform joins;
+    it cannot guarantee artifact-free output for every recording. ``window``
+    may be a SciPy window name, a SciPy window specification tuple, or a
+    one-dimensional NumPy array of length ``window_size``. ``"rect"`` is an
+    alias for SciPy's ``"boxcar"`` window. ``overlap`` is a fraction from 0
+    inclusive to 1 exclusive. ``search_size`` is the number of input samples
+    searched on either side of each expected grain position; by default it is
+    one quarter of ``window_size``. Named windows require SciPy.
+    """
+    _validate_record(record)
+    speed = _validate_speed_multiplier(speed_multiplier)
+    _validate_window_settings(window_size, overlap)
+    search_size = _validate_search_size(search_size, window_size)
+
+    float_record = _convert_record_to_float(record)
+    was_mono = float_record.ndim == 1
+    channels = float_record[:, np.newaxis] if was_mono else float_record
+    analysis_window = _make_window(window, window_size, channels.dtype)
+
+    output_length = max(1, round(len(channels) / speed))
+    synthesis_hop = max(1, int(window_size * (1.0 - float(overlap))))
+    analysis_hop = synthesis_hop * speed
+    shifted = _wsola_overlap_add(
+        channels,
+        analysis_window,
+        output_length,
+        synthesis_hop,
+        analysis_hop,
+        search_size,
+    )
+    return shifted[:, 0] if was_mono else shifted
+
+
+def _validate_speed_multiplier(speed_multiplier: float) -> float:
+    if isinstance(speed_multiplier, (bool, np.bool_)) or not isinstance(
+        speed_multiplier, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError("speed_multiplier must be a real number")
+    speed = float(speed_multiplier)
+    if not np.isfinite(speed) or speed <= 0:
+        raise ValueError("speed_multiplier must be finite and greater than 0")
+    return speed
+
+
+def _validate_search_size(search_size: int | None, window_size: int) -> int:
+    if search_size is None:
+        return window_size // 4
+    if isinstance(search_size, (bool, np.bool_)) or not isinstance(
+        search_size, (int, np.integer)
+    ):
+        raise TypeError("search_size must be a nonnegative integer or None")
+    if search_size < 0:
+        raise ValueError("search_size must be nonnegative")
+    return int(search_size)
+
+
+def _wsola_overlap_add(
+    record: np.ndarray,
+    window: np.ndarray,
+    output_length: int,
+    synthesis_hop: int,
+    analysis_hop: float,
+    search_size: int,
+) -> np.ndarray:
+    """Build a time-scaled signal from aligned, unresampled grains."""
+    window_size, channel_count = len(window), record.shape[1]
+    padding = window_size + search_size + synthesis_hop
+    output = np.zeros(
+        (output_length + 2 * padding, channel_count), dtype=record.dtype
+    )
+    weight_sum = np.zeros(output_length + 2 * padding, dtype=record.dtype)
+    timeline_start = padding
+    frame_index = 0
+
+    while True:
+        output_start = frame_index * synthesis_hop - window_size // 2
+        if output_start >= output_length:
+            break
+        padded_output_start = timeline_start + output_start
+        expected_input_start = round(frame_index * analysis_hop) - window_size // 2
+
+        if frame_index == 0:
+            input_start = expected_input_start
+        else:
+            input_start = _find_best_matching_start(
+                record,
+                output,
+                weight_sum,
+                padded_output_start,
+                expected_input_start,
+                window_size,
+                search_size,
+            )
+
+        frame = _extract_padded_frame(record, input_start, window_size)
+        output_slice = slice(padded_output_start, padded_output_start + window_size)
+        output[output_slice] += frame * window[:, np.newaxis]
+        weight_sum[output_slice] += window**2
+        frame_index += 1
+
+    output_region = slice(timeline_start, timeline_start + output_length)
+    weights = weight_sum[output_region]
+    result = np.zeros((output_length, channel_count), dtype=record.dtype)
+    covered = weights > np.finfo(weights.dtype).eps
+    result[covered] = output[output_region][covered] / weights[covered, np.newaxis]
+    return result
+
+
+def _find_best_matching_start(
+    record: np.ndarray,
+    output: np.ndarray,
+    weight_sum: np.ndarray,
+    output_start: int,
+    expected_input_start: int,
+    window_size: int,
+    search_size: int,
+) -> int:
+    """Choose the nearby grain with the closest existing overlap waveform."""
+    overlap_length = min(window_size, len(weight_sum) - output_start)
+    overlap_slice = slice(output_start, output_start + overlap_length)
+    existing_weights = weight_sum[overlap_slice]
+    valid = existing_weights > np.finfo(weight_sum.dtype).eps
+    if not np.any(valid):
+        return expected_input_start
+
+    existing = np.zeros((overlap_length, record.shape[1]), dtype=record.dtype)
+    existing[valid] = (
+        output[overlap_slice][valid] / existing_weights[valid, np.newaxis]
+    )
+    existing_values = existing[valid].reshape(-1)
+    existing_values = existing_values - np.mean(existing_values)
+    existing_norm = np.linalg.norm(existing_values)
+    if existing_norm == 0:
+        return expected_input_start
+
+    best_start = expected_input_start
+    best_score = -np.inf
+    for candidate_start in range(
+        expected_input_start - search_size,
+        expected_input_start + search_size + 1,
+    ):
+        candidate = _extract_padded_frame(record, candidate_start, window_size)
+        candidate_values = candidate[:overlap_length][valid].reshape(-1)
+        candidate_values = candidate_values - np.mean(candidate_values)
+        candidate_norm = np.linalg.norm(candidate_values)
+        if candidate_norm == 0:
+            score = -np.inf
+        else:
+            score = float(
+                np.dot(existing_values, candidate_values)
+                / (existing_norm * candidate_norm)
+            )
+        if score > best_score:
+            best_score = score
+            best_start = candidate_start
+    return best_start
 
 
 def _validate_record(record: np.ndarray) -> None:
