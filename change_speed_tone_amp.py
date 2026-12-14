@@ -34,8 +34,9 @@ def change_tone(
     SciPy's ``"boxcar"`` window. ``overlap`` is a fraction from 0 inclusive to
     1 exclusive. Defaults are a 2048-sample Hann window and 75% overlap.
 
-    The returned array is floating point. Linear interpolation is used
-    temporarily to resample each grain; a better resampler is a TODO.
+    The returned array is floating point. Each grain and its synthesis window
+    are resampled with SciPy's Fourier method. Fourier resampling treats its
+    input as periodic, which can affect the edges of individual grains.
     """
     _validate_record(record)
     multiplier = _validate_tone_multiplier(tone_multiplier)
@@ -172,14 +173,14 @@ def _overlap_add_grains(
     )
     weight_sum = np.zeros(sample_count + 2 * padding, dtype=record.dtype)
 
-    synthesis_window = _resample_to_length(analysis_window, grain_length)
+    synthesis_window = _fft_resample(analysis_window, grain_length)
     first_start = -(window_size // 2)
     stop_start = sample_count + window_size // 2 + 1
 
     for frame_start in range(first_start, stop_start, hop_size):
         frame = _extract_padded_frame(record, frame_start, window_size)
         windowed_frame = frame * analysis_window[:, np.newaxis]
-        shifted_frame = _resample_to_length(windowed_frame, grain_length)
+        shifted_frame = _fft_resample(windowed_frame, grain_length)
 
         # Resampling shortens grains for tone up and lengthens them for tone down.
         contribution = shifted_frame * synthesis_window[:, np.newaxis]
@@ -226,24 +227,12 @@ def _extract_padded_frame(
     return frame
 
 
-def _resample_to_length(samples: np.ndarray, output_length: int) -> np.ndarray:
-    """Linearly interpolate a 1D window or a 1D/2D sample frame to a new length."""
-    input_length = len(samples)
-    if input_length == output_length:
-        return samples.copy()
-    if input_length == 1:
-        return np.repeat(samples, output_length, axis=0)
+def _fft_resample(samples: np.ndarray, output_length: int) -> np.ndarray:
+    """Fourier-resample a 1D window or a 1D/2D sample frame along axis 0.
 
-    if output_length == 1:
-        positions = np.array([(input_length - 1) / 2.0])
-    else:
-        positions = np.linspace(0, input_length - 1, num=output_length)
+    SciPy's Fourier resampler adjusts the number of samples by truncating or
+    zero-padding the signal's FFT. It assumes the input is periodic.
+    """
+    from scipy.signal import resample
 
-    # TODO choose better resampling
-    left = np.floor(positions).astype(np.intp)
-    right = np.minimum(left + 1, input_length - 1)
-    fraction = positions - left
-
-    if samples.ndim == 2:
-        fraction = fraction[:, np.newaxis]
-    return samples[left] * (1.0 - fraction) + samples[right] * fraction
+    return resample(samples, output_length, axis=0)
