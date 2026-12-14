@@ -25,21 +25,36 @@ def change_tone(
     window: WindowSpec = "hann",
     overlap: float = 0.75,
 ) -> np.ndarray:
-    """Shift pitch while keeping the recording's duration and sample count.
+    """
+    Change the pitch while keeping the recording's duration and sample count.
 
-    ``tone_multiplier`` above 1 raises the pitch (2.0 is one octave up); a
-    value between 0 and 1 lowers it (0.5 is one octave down). Multichannel
-    arrays use shape ``(samples, channels)`` and retain their channel layout.
+    Returns mono input as a 1D array and multichannel input as a 2D array with
+    the same channel layout; the result uses floating-point samples.
 
-    ``window`` may be a SciPy window name, a SciPy window specification tuple
-    (for example, ``("gaussian", std)``), or a one-dimensional NumPy window
-    array of length ``window_size``. ``"rect"`` is accepted as an alias for
-    SciPy's ``"boxcar"`` window. ``overlap`` is a fraction from 0 inclusive to
-    1 exclusive. Defaults are a 2048-sample Hann window and 75% overlap.
+    Parameters
+    ----------
+    record - np.ndarray
+        Mono audio shaped ``(samples,)`` or multichannel audio shaped ``(samples,
+        channels)``.
+    tone_multiplier - float
+        Pitch multiplier; values above 1 raise pitch and values below 1 lower it (2.0 is one octave up).
+    window_size - int
+        Number of samples in each processing window.
+    window - WindowSpec
+        SciPy window name or tuple, or a NumPy array of length ``window_size``; ``"rect"`` aliases SciPy's ``"boxcar"`` window.
+    overlap - float
+        Fraction of overlap between 0 inclusive and 1 exclusive.
 
-    The returned array is floating point. Each grain and its synthesis window
-    are resampled with SciPy's Fourier method. Fourier resampling treats its
-    input as periodic, which can affect the edges of individual grains.
+    Returns
+    -------
+    np.ndarray: Floating-point audio with the input's sample count and channel
+        layout.
+
+    Notes
+    -----
+    The function Fourier-resamples each windowed grain and overlap-adds the
+    grains. Fourier resampling assumes each grain is periodic, which can affect
+    grain edges. Defaults are a 2048-sample Hann window and 75% overlap.
     """
     _validate_record(record)
     multiplier = _validate_tone_multiplier(tone_multiplier)
@@ -69,21 +84,42 @@ def change_speed(
     window: WindowSpec = "hann",
     overlap: float = 0.75,
 ) -> np.ndarray:
-    """Change playback speed while approximately preserving pitch.
+    """
+    Change playback speed while approximately preserving pitch.
 
-    ``speed_multiplier`` above 1 makes the recording faster and shorter; a
-    value between 0 and 1 makes it slower and longer. For example, 2.0 aims
-    for half the input sample count, while 0.5 aims for twice the count.
-    The returned array is floating point. Mono input stays 1D; multichannel
-    input has shape ``(samples, channels)`` and retains its channel layout.
+    Returns mono input as a 1D array and multichannel input as a 2D array with
+    the same channel layout. The result uses floating-point samples.
 
-    The function copies grains without resampling them and overlap-adds them
-    at fixed positions. The default 512-sample window keeps grains short; a
-    shorter window can reduce audible joins but may also affect sound quality.
-    ``window`` may be a SciPy window name, a SciPy window specification tuple,
-    or a one-dimensional NumPy array of length ``window_size``. ``"rect"`` is
-    an alias for SciPy's ``"boxcar"`` window. ``overlap`` is a fraction from 0
-    inclusive to 1 exclusive. Named windows require SciPy.
+    Parameters
+    ----------
+    record - np.ndarray
+        Mono audio shaped ``(samples)`` or multichannel audio shaped
+        ``(samples, channels)``.
+    speed_multiplier - float
+        Playback speed multiplier; values above 1 speed up and shorten the
+        recording, while values below 1 slow it down and lengthen it.
+    window_size - int
+        Number of samples in each processing window.
+    window - WindowSpec
+        SciPy window name or tuple, or a NumPy array of length ``window_size``;
+        ``"rect"`` aliases SciPy's ``"boxcar"`` window.
+    overlap - float
+        Fraction of overlap between 0 inclusive and 1 exclusive.
+
+    Returns
+    -------
+    np.ndarray
+        Floating-point audio with approximately
+        ``round(input_samples / speed_multiplier)`` samples and the input's
+        channel layout.
+
+    Notes
+    -----
+    The algorithm copies grains without resampling them. It advances through
+    the input by ``speed_multiplier`` times the output hop, then overlap-adds
+    each grain at a fixed output hop. This keeps the pitch within each grain
+    unchanged, though overlaps can produce audible artifacts, especially when
+    slowing down. Named windows require SciPy.
     """
     _validate_record(record)
     speed = _validate_speed_multiplier(speed_multiplier)
@@ -108,8 +144,20 @@ def change_speed(
 
 
 def _validate_speed_multiplier(speed_multiplier: float) -> float:
+    """Validate and convert a playback speed multiplier.
+
+    Parameters
+    ----------
+    speed_multiplier - float
+        Positive finite factor for changing playback speed.
+
+    Returns
+    -------
+    float
+        The validated multiplier as a Python float.
+    """
     if isinstance(speed_multiplier, (bool, np.bool_)) or not isinstance(
-        speed_multiplier, (int, float, np.integer, np.floating)
+            speed_multiplier, (int, float, np.integer, np.floating),
     ):
         raise TypeError("speed_multiplier must be a real number")
     speed = float(speed_multiplier)
@@ -125,11 +173,31 @@ def _overlap_add_time_scaled_grains(
     synthesis_hop: int,
     analysis_hop: float,
 ) -> np.ndarray:
-    """Build a time-scaled signal from fixed-position, unresampled grains."""
+    """
+    Build a time-scaled signal from fixed-position, unresampled grains.
+
+    Parameters
+    ----------
+    record - np.ndarray
+        Floating-point audio shaped ``(samples, channels)``.
+    window - np.ndarray
+        Window values applied to each grain.
+    output_length - int
+        Number of samples in the output.
+    synthesis_hop - int
+        Distance in output samples between consecutive grains.
+    analysis_hop - float
+        Distance in input samples between consecutive grains.
+
+    Returns
+    -------
+    np.ndarray
+        Time-scaled audio shaped ``(output_length, channels)``.
+    """
     window_size, channel_count = len(window), record.shape[1]
     padding = window_size + synthesis_hop
     output = np.zeros(
-        (output_length + 2 * padding, channel_count), dtype=record.dtype
+        (output_length + 2 * padding, channel_count), dtype=record.dtype,
     )
     weight_sum = np.zeros(output_length + 2 * padding, dtype=record.dtype)
     timeline_start = padding
@@ -144,7 +212,7 @@ def _overlap_add_time_scaled_grains(
         frame = _extract_padded_frame(record, expected_input_start, window_size)
         output_slice = slice(padded_output_start, padded_output_start + window_size)
         output[output_slice] += frame * window[:, np.newaxis]
-        weight_sum[output_slice] += window**2
+        weight_sum[output_slice] += window ** 2
         frame_index += 1
 
     output_region = slice(timeline_start, timeline_start + output_length)
@@ -156,6 +224,18 @@ def _overlap_add_time_scaled_grains(
 
 
 def _validate_record(record: np.ndarray) -> None:
+    """Check that a recording is a nonempty mono or multichannel array.
+
+    Parameters
+    ----------
+    record - np.ndarray
+        Audio samples shaped ``(samples,)`` or ``(samples, channels)``.
+
+    Returns
+    -------
+    None
+        No value is returned; invalid input raises an exception.
+    """
     if not isinstance(record, np.ndarray):
         raise TypeError("record must be a NumPy array")
     if record.ndim not in (1, 2):
@@ -169,8 +249,20 @@ def _validate_record(record: np.ndarray) -> None:
 
 
 def _validate_tone_multiplier(tone_multiplier: float) -> float:
+    """Validate and convert a pitch multiplier.
+
+    Parameters
+    ----------
+    tone_multiplier - float
+        Positive finite factor for changing pitch.
+
+    Returns
+    -------
+    float
+        The validated multiplier as a Python float.
+    """
     if isinstance(tone_multiplier, (bool, np.bool_)) or not isinstance(
-        tone_multiplier, (int, float, np.integer, np.floating)
+            tone_multiplier, (int, float, np.integer, np.floating),
     ):
         raise TypeError("tone_multiplier must be a real number")
     multiplier = float(tone_multiplier)
@@ -180,14 +272,28 @@ def _validate_tone_multiplier(tone_multiplier: float) -> float:
 
 
 def _validate_window_settings(window_size: int, overlap: float) -> None:
+    """Check the window size and overlap fraction.
+
+    Parameters
+    ----------
+    window_size - int
+        Number of samples in each window; must be at least 2.
+    overlap - float
+        Window overlap fraction in the range from 0 inclusive to 1 exclusive.
+
+    Returns
+    -------
+    None
+        No value is returned; invalid settings raise an exception.
+    """
     if isinstance(window_size, (bool, np.bool_)) or not isinstance(
-        window_size, (int, np.integer)
+            window_size, (int, np.integer),
     ):
         raise TypeError("window_size must be an integer number of samples")
     if window_size < 2:
         raise ValueError("window_size must be at least 2 samples")
     if isinstance(overlap, (bool, np.bool_)) or not isinstance(
-        overlap, (int, float, np.integer, np.floating)
+            overlap, (int, float, np.integer, np.floating),
     ):
         raise TypeError("overlap must be a number between 0 and 1")
     if not np.isfinite(overlap) or not 0 <= overlap < 1:
@@ -195,7 +301,19 @@ def _validate_window_settings(window_size: int, overlap: float) -> None:
 
 
 def _convert_record_to_float(record: np.ndarray) -> np.ndarray:
-    """Use floating point for overlap-add and normalize integer PCM input."""
+    """
+    Convert audio to floating point, normalizing integer PCM samples.
+
+    Parameters
+    ----------
+    record - np.ndarray
+        Valid mono or multichannel audio array.
+
+    Returns
+    -------
+    np.ndarray
+        Floating-point audio with the same shape as the input.
+    """
     float_dtype = np.float64 if record.dtype.itemsize > 4 else np.float32
 
     if record.dtype.kind == "i":
@@ -214,7 +332,23 @@ def _make_window(
     window_size: int,
     dtype: np.dtype,
 ) -> np.ndarray:
-    """Return a checked window array of the requested length."""
+    """
+    Create or validate a window with the requested length.
+
+    Parameters
+    ----------
+    window - WindowSpec
+        SciPy window name or tuple, or a one-dimensional NumPy window array.
+    window_size - int
+        Required number of window samples.
+    dtype - np.dtype
+        Numeric dtype used for the returned window values.
+
+    Returns
+    -------
+    np.ndarray
+        Finite, nonzero window values shaped ``(window_size,)``.
+    """
     if isinstance(window, np.ndarray):
         if window.ndim != 1:
             raise ValueError("a NumPy window must be one-dimensional")
@@ -229,7 +363,9 @@ def _make_window(
         try:
             from scipy.signal.windows import get_window
         except ImportError as exc:
-            raise ImportError("Creating named windows requires the 'scipy' package") from exc
+            raise ImportError(
+                "Creating named windows requires the 'scipy' package",
+            ) from exc
 
         specification = "boxcar" if window == "rect" else window
         try:
@@ -248,7 +384,23 @@ def _make_window(
 
 
 def _calculate_hop_size(window_size: int, grain_length: int, overlap: float) -> int:
-    """Choose a hop that leaves no gaps in the shorter grain."""
+    """
+    Choose a grain hop based on the shorter of the input and output grains.
+
+    Parameters
+    ----------
+    window_size - int
+        Number of samples in an input grain.
+    grain_length - int
+        Number of samples in a resampled grain.
+    overlap - float
+        Fraction of overlap between 0 inclusive and 1 exclusive.
+
+    Returns
+    -------
+    int
+        Hop size in samples, with a minimum of 1.
+    """
     shortest_grain = min(window_size, grain_length)
     return max(1, int(shortest_grain * (1.0 - float(overlap))))
 
@@ -259,13 +411,31 @@ def _overlap_add_grains(
     grain_length: int,
     hop_size: int,
 ) -> np.ndarray:
-    """Resample, center, overlap, and normalize all grains."""
+    """
+    Resample, center, overlap, and normalize windowed grains.
+
+    Parameters
+    ----------
+    record - np.ndarray
+        Floating-point audio shaped ``(samples, channels)``.
+    analysis_window - np.ndarray
+        Window applied to each input grain.
+    grain_length - int
+        Number of samples in each resampled grain.
+    hop_size - int
+        Distance in samples between consecutive input grains.
+
+    Returns
+    -------
+    np.ndarray
+        Pitch-shifted audio shaped like ``record``.
+    """
     sample_count, channel_count = record.shape
     window_size = len(analysis_window)
     padding = window_size + grain_length + hop_size
 
     output = np.zeros(
-        (sample_count + 2 * padding, channel_count), dtype=record.dtype
+        (sample_count + 2 * padding, channel_count), dtype=record.dtype,
     )
     weight_sum = np.zeros(sample_count + 2 * padding, dtype=record.dtype)
 
@@ -280,7 +450,7 @@ def _overlap_add_grains(
 
         # Resampling shortens grains for tone up and lengthens them for tone down.
         contribution = shifted_frame * synthesis_window[:, np.newaxis]
-        frame_weights = synthesis_window**2
+        frame_weights = synthesis_window ** 2
 
         # Keep each grain centered at its original position on the timeline.
         output_start = frame_start + (window_size - grain_length) // 2
@@ -295,7 +465,7 @@ def _overlap_add_grains(
     if np.any(original_weights <= 0):
         raise ValueError(
             "the chosen window and overlap leave samples uncovered; "
-            "use a window with nonzero values across its length or increase overlap"
+            "use a window with nonzero values across its length or increase overlap",
         )
 
     # Trim the assembled signal at the boundaries to restore the input length.
@@ -309,7 +479,23 @@ def _extract_padded_frame(
     frame_start: int,
     frame_length: int,
 ) -> np.ndarray:
-    """Copy one frame, filling samples beyond the recording with zeros."""
+    """
+    Copy a frame and fill any out-of-recording samples with zeros.
+
+    Parameters
+    ----------
+    record - np.ndarray
+        Source audio shaped ``(samples, channels)``.
+    frame_start - int
+        Starting sample position of the frame in the source.
+    frame_length - int
+        Number of samples to copy.
+
+    Returns
+    -------
+    np.ndarray
+        Frame shaped ``(frame_length, channels)``.
+    """
     frame = np.zeros((frame_length, record.shape[1]), dtype=record.dtype)
     source_start = max(frame_start, 0)
     source_end = min(frame_start + frame_length, len(record))
@@ -324,10 +510,25 @@ def _extract_padded_frame(
 
 
 def _fft_resample(samples: np.ndarray, output_length: int) -> np.ndarray:
-    """Fourier-resample a 1D window or a 1D/2D sample frame along axis 0.
+    """
+    Resample a window or audio frame along its first axis using the FFT.
 
-    SciPy's Fourier resampler adjusts the number of samples by truncating or
-    zero-padding the signal's FFT. It assumes the input is periodic.
+    Parameters
+    ----------
+    samples - np.ndarray
+        One-dimensional data or 1D/2D audio samples to resample.
+    output_length - int
+        Required number of samples along axis 0.
+
+    Returns
+    -------
+    np.ndarray
+        Fourier-resampled data with ``output_length`` samples along axis 0.
+
+    Notes
+    -----
+    SciPy's Fourier resampler adjusts the sample count by truncating or
+    zero-padding the FFT. It assumes the input is periodic.
     """
     from scipy.signal import resample
 
