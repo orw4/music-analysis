@@ -13,21 +13,19 @@ violin_new_path = (
     r"C:\Users\or\Projects\music processing\test recordings\tone, speed, "
     r"amp "
     r"changes"
-    r"\tone_0_5_violin_John_Harrison_with_the_Wichita_State_University_Chamber_Players_"
+    r"\speed_2_violin_John_Harrison_with_the_Wichita_State_University_Chamber_Players_"
     r"-_05_-_Summer_Mvt_2_Adagio.mp3")
 
 if __name__ == '__main__':
     print("start")
 
     record_violin = read(violin_path)
-    violin_octave = change_tone(record_violin, 0.5)
+    violin_changed = change_speed(record_violin, 2)
     fig, ax=plt.subplots(1,2, sharex=True, sharey=True)
     ax[0].specgram(record_violin, NFFT=1024, Fs=44100)
-    ax[1].specgram(violin_octave, NFFT=1024, Fs=44100)
+    ax[1].specgram(violin_changed, NFFT=1024, Fs=44100)
     plt.show()
 
-    write(violin_octave, filepath=violin_new_path)
+    write(violin_changed, filepath=violin_new_path)
 
     print("end")
-
-    #TODO check on 0.5 and if it works commit and tell codex to continue
