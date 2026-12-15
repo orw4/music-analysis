@@ -164,11 +164,14 @@ def change_tone(
     In multiplier mode, values above 1 raise pitch and values below 1 lower
     it; for example, 2.0 is one octave up. A semitone number of 12 is one
     octave up, -12 is one octave down, and 0 leaves pitch unchanged.
-    Before processing each grain after the first, it searches nearby source
-    positions for the best correlation with the previous grain's overlap. It
-    Fourier-resamples each aligned, windowed grain and overlap-adds the result.
-    Fourier resampling assumes each grain is periodic, which can affect grain
-    edges. Defaults are a 2048-sample Hann window and 75% overlap.
+    For each grain, it computes cyclic autocorrelation over a context twice
+    the desired window size. It chooses a peak near the desired window size
+    and uses that peak lag as the grain length. The search range is set by
+    ``AUTOCORRELATION_PEAK_RANGE_FRACTION`` in ``constants.py``. Each windowed
+    grain is then Fourier-resampled, phase-aligned to the previous output grain
+    over their overlap, and overlap-added. Fourier resampling assumes each
+    grain is periodic, which can affect grain edges. Defaults are a 2048-sample
+    Hann window and 75% overlap.
     """
     _validate_record(record)
     multiplier = _convert_tone_value_to_multiplier(tone_value_change, tone_mode)
@@ -180,23 +183,15 @@ def change_tone(
     was_mono = float_record.ndim == 1
     channels = float_record[:, np.newaxis] if was_mono else float_record
 
-    analysis_window = _make_window(window, window_size, channels.dtype)
-    grain_length = max(1, round(window_size / multiplier))
-    hop_size = _calculate_hop_size(window_size, grain_length, overlap)
+    _make_window(window, window_size, channels.dtype)
 
     shifted = _overlap_add_grains(
         channels,
-        analysis_window,
-        grain_length,
-        hop_size,
-        _describe_window(window),
-        overlap,
+        window,
+        window_size,
         multiplier,
-        (
-            _alignment_search_radius(window_size)
-            if multiplier != 1.0
-            else 0
-        ),
+        overlap,
+        _describe_window(window),
     )
     return shifted[:, 0] if was_mono else shifted
 
@@ -241,17 +236,18 @@ def change_speed(
 
     Notes
     -----
-    The algorithm copies grains without resampling them. It advances through
+    The algorithm copies grains without resampling them. For each grain, it
+    computes cyclic autocorrelation over a context twice the desired window
+    size and uses a peak near that size as the grain length. It advances through
     the input by ``speed_multiplier`` times the output hop, then overlap-adds
-    each grain at a fixed output hop. This keeps the pitch within each grain
-    unchanged, though overlaps can produce audible artifacts, especially when
-    slowing down. Before processing each grain after the first, the function
-    searches nearby source positions for the best correlation with the previous
-    grain's overlap. Expected input positions are spaced by
-    ``speed_multiplier`` times the output hop. When ``speed_multiplier`` is
-    above 1, it cannot exceed the recording's sample count divided by
-    ``window_size``. The shared default window is Hann. Other named windows
-    require SciPy.
+    each grain. This keeps pitch within each grain approximately unchanged,
+    though overlaps can produce audible artifacts. Each grain receives a
+    unit-magnitude phase rotation chosen from its complex cross-correlation
+    with the previous grain. The autocorrelation search range is set by
+    ``AUTOCORRELATION_PEAK_RANGE_FRACTION`` in ``constants.py``.
+    When ``speed_multiplier`` is above 1, it cannot exceed the recording's
+    sample count divided by ``window_size``. The shared default window is Hann.
+    Other named windows require SciPy.
     """
     _validate_record(record)
     speed = _validate_speed_multiplier(speed_multiplier)
@@ -262,20 +258,16 @@ def change_speed(
     float_record = _convert_record_to_float(record)
     was_mono = float_record.ndim == 1
     channels = float_record[:, np.newaxis] if was_mono else float_record
-    analysis_window = _make_window(window, window_size, channels.dtype)
+    _make_window(window, window_size, channels.dtype)
 
     output_length = max(1, round(len(channels) / speed))
-    synthesis_hop = max(1, int(window_size * (1.0 - float(overlap))))
-    analysis_hop = synthesis_hop * speed
     shifted = _overlap_add_time_scaled_grains(
         channels,
-        analysis_window,
         output_length,
-        synthesis_hop,
-        analysis_hop,
+        window,
+        window_size,
         _describe_window(window),
         overlap,
-        _alignment_search_radius(window_size) if speed != 1.0 else 0,
         speed,
     )
     return shifted[:, 0] if was_mono else shifted
@@ -933,96 +925,166 @@ def _validate_compression_limit(
 
 def _overlap_add_time_scaled_grains(
     record: np.ndarray,
-    window: np.ndarray,
     output_length: int,
-    synthesis_hop: int,
-    analysis_hop: float,
+    window_spec: WindowSpec,
+    desired_window_size: int,
     window_description: str,
     overlap: float,
-    alignment_search_radius: int,
     speed_multiplier: float,
 ) -> np.ndarray:
     """
-    Build a time-scaled signal from aligned, unresampled grains.
+    Build a time-scaled signal from autocorrelation-sized, unresampled grains.
 
     Parameters
     ----------
     record - np.ndarray
         Floating-point audio shaped ``(samples, channels)``.
-    window - np.ndarray
-        Window values applied to each grain.
     output_length - int
         Number of samples in the output.
-    synthesis_hop - int
-        Distance in output samples between consecutive grains.
-    analysis_hop - float
-        Average distance in input samples between output grain placements.
+    window_spec - WindowSpec
+        Window name, tuple, or NumPy window array.
+    desired_window_size - int
+        Requested window size used to select autocorrelation peaks.
     window_description - str
         Readable description of the selected window.
     overlap - float
         Requested fraction of overlap between consecutive output grains.
-    alignment_search_radius - int
-        Maximum number of nearby input samples to search on either side.
     speed_multiplier - float
-        Ratio of input hop to output hop.
+        Ratio between input and output movement.
 
     Returns
     -------
     np.ndarray
         Time-scaled audio shaped ``(output_length, channels)``.
     """
-    window_size, channel_count = len(window), record.shape[1]
-    padding = window_size + synthesis_hop
+    channel_count = record.shape[1]
+    maximum_window_size = _maximum_autocorrelation_window_size(
+        desired_window_size,
+    )
+    padding = desired_window_size + 2 * maximum_window_size
     output = np.zeros(
         (output_length + 2 * padding, channel_count), dtype=record.dtype,
     )
     weight_sum = np.zeros(output_length + 2 * padding, dtype=record.dtype)
     timeline_start = padding
-    frame_index = 0
-    previous_frame = None
-    previous_input_start = None
+    desired_frame_start = -(desired_window_size // 2)
+    input_position = float(desired_frame_start)
+    output_start = desired_frame_start
+    last_window_size = desired_window_size
+    last_hop_size = max(1, int(desired_window_size * (1.0 - overlap)))
+    previous_grain = None
+    previous_output_start = None
 
-    while True:
-        output_start = frame_index * synthesis_hop - window_size // 2
-        if output_start >= output_length:
-            break
-        padded_output_start = timeline_start + output_start
-        expected_input_start = round(frame_index * analysis_hop) - window_size // 2
-        comparison_length = max(0, window_size - synthesis_hop)
-        input_start = expected_input_start
-        fractional_shift = 0.0
-        if previous_frame is not None and comparison_length > 1:
-            input_start, fractional_shift = _find_best_input_alignment(
-                record,
-                previous_frame,
-                expected_input_start,
-                previous_input_start,
-                comparison_length,
-                alignment_search_radius,
+    while output_start < output_length:
+        input_start = round(input_position)
+        actual_window_size = _find_autocorrelation_window_size(
+            record,
+            input_start,
+            desired_window_size,
+        )
+        analysis_window = _make_adaptive_window(
+            window_spec,
+            desired_window_size,
+            actual_window_size,
+            record.dtype,
+        )
+        frame = _extract_padded_frame(record, input_start, actual_window_size)
+        output_slice_start = timeline_start + output_start
+        output_slice = slice(
+            output_slice_start,
+            output_slice_start + actual_window_size,
+        )
+        padded_frame = frame * analysis_window[:, np.newaxis]
+        if previous_grain is not None:
+            padded_frame = _phase_align_grain(
+                previous_grain,
+                padded_frame,
+                previous_output_start,
+                output_start,
             )
-        frame = _extract_padded_frame(record, input_start, window_size)
-        if fractional_shift:
-            frame = _fourier_shift_frame(frame, -fractional_shift)
-        previous_frame = frame
-        previous_input_start = input_start
-        output_slice = slice(padded_output_start, padded_output_start + window_size)
-        output[output_slice] += frame * window[:, np.newaxis]
-        weight_sum[output_slice] += window ** 2
-        frame_index += 1
+        output[output_slice] += padded_frame
+        weight_sum[output_slice] += analysis_window ** 2
+        previous_grain = padded_frame
+        previous_output_start = output_start
+
+        hop_size = max(1, int(actual_window_size * (1.0 - overlap)))
+        input_position += speed_multiplier * hop_size
+        output_start += hop_size
+        last_window_size = actual_window_size
+        last_hop_size = hop_size
 
     output_region = slice(timeline_start, timeline_start + output_length)
     weights = weight_sum[output_region]
     if np.any(weights <= np.finfo(weights.dtype).eps):
         raise ValueError(
             "the chosen settings leave output samples uncovered: "
-            f"window={window_description}, window_size={window_size}, "
+            f"window={window_description}, desired_window_size="
+            f"{desired_window_size}, actual_window_size={last_window_size}, "
             f"overlap={overlap:g}, speed_multiplier={speed_multiplier:g}, "
-            f"analysis_hop/synthesis_hop={analysis_hop / synthesis_hop:g}, "
-            f"synthesis_hop/window_size={synthesis_hop / window_size:g}. "
-            "For Hann, use overlap > 0 so synthesis_hop/window_size < 1; "
+            f"output_hop/window_size={last_hop_size / last_window_size:g}. "
+            "For Hann, use overlap > 0 so output_hop/window_size < 1; "
             "otherwise choose a window with nonzero values where the grains meet",
         )
     return output[output_region] / weights[:, np.newaxis]
+
+
+def _phase_align_grain(
+    previous_grain: np.ndarray,
+    current_grain: np.ndarray,
+    previous_start: int,
+    current_start: int,
+) -> np.ndarray:
+    """Rotate a grain's phase to best match its predecessor over their overlap.
+
+    Parameters
+    ----------
+    previous_grain - np.ndarray
+        Already windowed previous grain shaped ``(samples, channels)``.
+    current_grain - np.ndarray
+        Already windowed current grain shaped ``(samples, channels)``.
+    previous_start - int
+        Previous grain's start in the output timeline.
+    current_start - int
+        Current grain's start in the output timeline.
+
+    Returns
+    -------
+    np.ndarray
+        Current grain after a unit-magnitude phase rotation.
+
+    Notes
+    -----
+    The phase correction is the angle of the complex cross-correlation of the
+    analytic signals over the overlap. The current analytic signal is
+    multiplied by ``exp(1j * correction)``; its magnitude is unchanged.
+    """
+    overlap_start = max(previous_start, current_start)
+    overlap_end = min(
+        previous_start + len(previous_grain),
+        current_start + len(current_grain),
+    )
+    if overlap_end <= overlap_start:
+        return current_grain
+
+    from scipy.signal import hilbert
+
+    previous_analytic = hilbert(previous_grain, axis=0)
+    current_analytic = hilbert(current_grain, axis=0)
+    previous_overlap = previous_analytic[
+        overlap_start - previous_start:overlap_end - previous_start
+    ]
+    current_overlap = current_analytic[
+        overlap_start - current_start:overlap_end - current_start
+    ]
+    cross_correlation = np.sum(
+        previous_overlap * np.conjugate(current_overlap),
+    )
+    if not np.isfinite(cross_correlation) or abs(cross_correlation) == 0:
+        return current_grain
+
+    phase_correction = np.angle(cross_correlation)
+    rotated = np.real(current_analytic * np.exp(1j * phase_correction))
+    return rotated.astype(current_grain.dtype, copy=False)
 
 
 def _validate_record(record: np.ndarray) -> None:
@@ -1265,203 +1327,136 @@ def _describe_window(window: WindowSpec) -> str:
     return repr(window)
 
 
-def _alignment_search_radius(window_size: int) -> int:
-    """Calculate the local source-position search radius.
+def _maximum_autocorrelation_window_size(desired_window_size: int) -> int:
+    """Calculate the largest lag allowed by the autocorrelation search range.
+
+    Parameters
+    ----------
+    desired_window_size - int
+        Requested base window size in samples.
 
     Returns
     -------
     int
-        Search radius in samples on either side of an expected frame start.
+        Maximum selected window length in samples.
     """
-    return max(
-        1,
-        round(window_size * DEFAULT_ALIGNMENT_SEARCH_RANGE_FRACTION),
+    return min(
+        2 * desired_window_size - 1,
+        round(
+            desired_window_size
+            * (1.0 + AUTOCORRELATION_PEAK_RANGE_FRACTION),
+        ),
     )
 
 
-def _find_best_input_alignment(
+def _find_autocorrelation_window_size(
     record: np.ndarray,
-    previous_frame: np.ndarray,
-    expected_start: int,
-    previous_start: int,
-    comparison_length: int,
-    search_radius: int,
-) -> tuple[int, float]:
-    """Choose the nearby input start with the strongest normalized correlation.
+    context_start: int,
+    desired_window_size: int,
+) -> int:
+    """Choose a grain length from a cyclic autocorrelation peak near the target.
 
     Parameters
     ----------
     record - np.ndarray
-        Source audio shaped ``(samples, channels)``.
-    previous_frame - np.ndarray
-        Previously selected source frame shaped ``(window_size, channels)``.
-    expected_start - int
-        Expected source position for the next frame.
-    previous_start - int
-        Source position selected for the previous frame.
-    comparison_length - int
-        Number of overlapping samples used in the correlation.
-    search_radius - int
-        Maximum integer offset to examine in samples.
+        Audio shaped ``(samples, channels)``.
+    context_start - int
+        Start of the local context in the source recording.
+    desired_window_size - int
+        Desired window size and expected autocorrelation lag, in samples.
 
     Returns
     -------
-    tuple[int, float]
-        Selected integer source start and fractional-sample offset.
+    int
+        Peak lag selected as the grain length, in samples.
 
     Notes
     -----
-    SciPy computes normalized correlations for the candidate positions. A
-    parabolic interpolation around the best integer shift estimates a
-    fractional-sample offset for the Fourier phase-shift step.
+    The context is twice the desired window size. Correlation values are not
+    normalized. The range around the desired lag is set by
+    ``AUTOCORRELATION_PEAK_RANGE_FRACTION``.
     """
-    if comparison_length <= 1:
-        return max(expected_start, previous_start), 0.0
+    from scipy.fft import irfft, rfft
 
-    lowest_shift = max(-search_radius, previous_start - expected_start)
-    highest_shift = search_radius
-    if lowest_shift > highest_shift:
-        return max(expected_start, previous_start), 0.0
-
-    context_start = expected_start + lowest_shift
-    context_length = highest_shift - lowest_shift + comparison_length
+    context_length = 2 * desired_window_size
     context = _extract_padded_frame(record, context_start, context_length)
-    reference = previous_frame[-comparison_length:].astype(np.float64)
-    reference -= np.mean(reference, axis=0, keepdims=True)
-    reference_energy = np.sum(reference ** 2)
-    if reference_energy <= np.finfo(np.float64).tiny:
-        return max(expected_start, previous_start), 0.0
+    context -= np.mean(context, axis=0, keepdims=True)
+    spectrum = rfft(context, axis=0)
+    power = np.sum(np.abs(spectrum) ** 2, axis=1)
+    cyclic_autocorrelation = irfft(power, n=context_length)
 
-    from scipy.signal import correlate
-
-    context = context.astype(np.float64)
-    correlation = np.zeros(highest_shift - lowest_shift + 1, dtype=np.float64)
-    candidate_sum = np.zeros_like(correlation)
-    candidate_square_sum = np.zeros_like(correlation)
-    ones = np.ones(comparison_length, dtype=np.float64)
-
-    for channel in range(record.shape[1]):
-        channel_samples = context[:, channel]
-        channel_reference = reference[:, channel]
-        correlation += correlate(
-            channel_samples,
-            channel_reference,
-            mode="valid",
-            method="fft",
-        )
-        candidate_sum += correlate(
-            channel_samples,
-            ones,
-            mode="valid",
-            method="fft",
-        )
-        candidate_square_sum += correlate(
-            channel_samples ** 2,
-            ones,
-            mode="valid",
-            method="fft",
-        )
-
-    candidate_energy = candidate_square_sum - candidate_sum ** 2 / comparison_length
-    scores = np.full_like(correlation, -np.inf)
-    valid = candidate_energy > np.finfo(np.float64).tiny
-    scores[valid] = correlation[valid] / np.sqrt(
-        reference_energy * candidate_energy[valid],
+    peak_range = AUTOCORRELATION_PEAK_RANGE_FRACTION
+    minimum_lag = max(1, round(desired_window_size * (1.0 - peak_range)))
+    maximum_lag = min(
+        context_length - 1,
+        round(desired_window_size * (1.0 + peak_range)),
     )
-    if not np.any(np.isfinite(scores)):
-        return max(expected_start, previous_start), 0.0
+    if maximum_lag < minimum_lag:
+        return desired_window_size
 
-    best_index = int(np.argmax(scores))
-    fractional_offset = 0.0
-    if 0 < best_index < len(scores) - 1:
-        left, center, right = scores[best_index - 1:best_index + 2]
-        denominator = left - 2.0 * center + right
-        if np.isfinite(denominator) and denominator < 0:
-            fractional_offset = float(
-                np.clip(0.5 * (left - right) / denominator, -0.5, 0.5),
-            )
-
-    return (
-        expected_start + lowest_shift + best_index,
-        fractional_offset,
-    )
+    candidate_lags = cyclic_autocorrelation[minimum_lag:maximum_lag + 1]
+    return minimum_lag + int(np.argmax(candidate_lags))
 
 
-def _fourier_shift_frame(frame: np.ndarray, shift_samples: float) -> np.ndarray:
-    """Shift a frame fractionally while preserving its sample rate and length.
+def _make_adaptive_window(
+    window_spec: WindowSpec,
+    desired_window_size: int,
+    actual_window_size: int,
+    dtype: np.dtype,
+) -> np.ndarray:
+    """Create a selected window with an autocorrelation-chosen length.
 
     Parameters
     ----------
-    frame - np.ndarray
-        Audio frame shaped ``(samples, channels)``.
-    shift_samples - float
-        Time shift in samples; positive values delay the frame.
+    window_spec - WindowSpec
+        Selected SciPy window or user-supplied NumPy window.
+    desired_window_size - int
+        Length of a user-supplied window array.
+    actual_window_size - int
+        Length selected from the autocorrelation peak.
+    dtype - np.dtype
+        Desired output dtype.
 
     Returns
     -------
     np.ndarray
-        Fractionally shifted frame with the same shape and dtype as ``frame``.
-
-    Zero-padding around the frame reduces the circular wraparound that a
-    phase shift would otherwise create. The shift is applied by multiplying
-    its Fourier transform by the corresponding complex phase ramp.
+        Window values shaped ``(actual_window_size,)``.
     """
-    from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
-
-    frame_length = len(frame)
-    fft_length = next_fast_len(3 * frame_length)
-    padding_before = (fft_length - frame_length) // 2
-    padded = np.zeros((fft_length, frame.shape[1]), dtype=frame.dtype)
-    padded[padding_before:padding_before + frame_length] = frame
-
-    spectrum = rfft(padded, axis=0)
-    frequencies = rfftfreq(fft_length, d=1.0)
-    phase_shift = np.exp(-2j * np.pi * frequencies * shift_samples).astype(
-        spectrum.dtype,
-        copy=False,
-    )
-    shifted_padded = irfft(
-        spectrum * phase_shift[:, np.newaxis],
-        n=fft_length,
-        axis=0,
-    )
-    return shifted_padded[padding_before:padding_before + frame_length].astype(
-        frame.dtype,
-        copy=False,
-    )
+    if isinstance(window_spec, np.ndarray):
+        old_positions = np.linspace(0.0, 1.0, desired_window_size)
+        new_positions = np.linspace(0.0, 1.0, actual_window_size)
+        return np.interp(new_positions, old_positions, window_spec).astype(
+            dtype,
+            copy=False,
+        )
+    return _make_window(window_spec, actual_window_size, dtype)
 
 
 def _overlap_add_grains(
     record: np.ndarray,
-    analysis_window: np.ndarray,
-    grain_length: int,
-    hop_size: int,
-    window_description: str,
-    overlap: float,
+    window_spec: WindowSpec,
+    desired_window_size: int,
     tone_multiplier: float,
-    alignment_search_radius: int,
+    overlap: float,
+    window_description: str,
 ) -> np.ndarray:
     """
-    Resample, center, overlap, and normalize windowed grains.
+    Autocorrelation-size, resample, center, and overlap-add audio grains.
 
     Parameters
     ----------
     record - np.ndarray
         Floating-point audio shaped ``(samples, channels)``.
-    analysis_window - np.ndarray
-        Window applied to each input grain.
-    grain_length - int
-        Number of samples in each resampled grain.
-    hop_size - int
-        Distance in samples between consecutive input grains.
-    window_description - str
-        Readable description of the selected window.
+    window_spec - WindowSpec
+        Window name, tuple, or NumPy window array.
+    desired_window_size - int
+        Requested window size used as the target autocorrelation lag.
+    tone_multiplier - float
+        Factor used to resample each grain and change pitch.
     overlap - float
         Requested fraction of overlap between consecutive grains.
-    tone_multiplier - float
-        Effective pitch multiplier.
-    alignment_search_radius - int
-        Maximum number of nearby input samples to search on either side.
+    window_description - str
+        Readable description of the selected window.
 
     Returns
     -------
@@ -1469,38 +1464,57 @@ def _overlap_add_grains(
         Pitch-shifted audio shaped like ``record``.
     """
     sample_count, channel_count = record.shape
-    window_size = len(analysis_window)
-    padding = window_size + grain_length + hop_size
+    maximum_window_size = _maximum_autocorrelation_window_size(
+        desired_window_size,
+    )
+    maximum_grain_length = max(
+        1,
+        round(maximum_window_size / tone_multiplier),
+    )
+    maximum_hop_size = _calculate_hop_size(
+        maximum_window_size,
+        maximum_grain_length,
+        overlap,
+    )
+    padding = (
+        desired_window_size
+        + maximum_window_size
+        + maximum_grain_length
+        + maximum_hop_size
+    )
 
     output = np.zeros(
         (sample_count + 2 * padding, channel_count), dtype=record.dtype,
     )
     weight_sum = np.zeros(sample_count + 2 * padding, dtype=record.dtype)
 
-    synthesis_window = _fft_resample(analysis_window, grain_length)
-    first_start = -(window_size // 2)
-    stop_start = sample_count + window_size // 2 + 1
-    previous_frame = None
-    previous_input_start = None
+    frame_start = -(desired_window_size // 2)
+    stop_start = sample_count + desired_window_size // 2 + 1
+    last_window_size = desired_window_size
+    last_grain_length = max(1, round(desired_window_size / tone_multiplier))
+    last_hop_size = _calculate_hop_size(
+        desired_window_size,
+        last_grain_length,
+        overlap,
+    )
+    previous_grain = None
+    previous_output_start = None
 
-    for frame_start in range(first_start, stop_start, hop_size):
-        input_start = frame_start
-        fractional_shift = 0.0
-        comparison_length = max(0, window_size - hop_size)
-        if previous_frame is not None and comparison_length > 1:
-            input_start, fractional_shift = _find_best_input_alignment(
-                record,
-                previous_frame,
-                frame_start,
-                previous_input_start,
-                comparison_length,
-                alignment_search_radius,
-            )
-        frame = _extract_padded_frame(record, input_start, window_size)
-        if fractional_shift:
-            frame = _fourier_shift_frame(frame, -fractional_shift)
-        previous_frame = frame
-        previous_input_start = input_start
+    while frame_start < stop_start:
+        actual_window_size = _find_autocorrelation_window_size(
+            record,
+            frame_start,
+            desired_window_size,
+        )
+        grain_length = max(1, round(actual_window_size / tone_multiplier))
+        analysis_window = _make_adaptive_window(
+            window_spec,
+            desired_window_size,
+            actual_window_size,
+            record.dtype,
+        )
+        synthesis_window = _fft_resample(analysis_window, grain_length)
+        frame = _extract_padded_frame(record, frame_start, actual_window_size)
         windowed_frame = frame * analysis_window[:, np.newaxis]
         shifted_frame = _fft_resample(windowed_frame, grain_length)
 
@@ -1509,22 +1523,42 @@ def _overlap_add_grains(
         frame_weights = synthesis_window ** 2
 
         # Keep each grain centered at its original position on the timeline.
-        output_start = frame_start + (window_size - grain_length) // 2
+        output_start = frame_start + (actual_window_size - grain_length) // 2
+        if previous_grain is not None:
+            contribution = _phase_align_grain(
+                previous_grain,
+                contribution,
+                previous_output_start,
+                output_start,
+            )
         output_slice_start = padding + output_start
         output_slice = slice(output_slice_start, output_slice_start + grain_length)
 
         output[output_slice] += contribution
         weight_sum[output_slice] += frame_weights
+        previous_grain = contribution
+        previous_output_start = output_start
+        hop_size = _calculate_hop_size(
+            actual_window_size,
+            grain_length,
+            overlap,
+        )
+        frame_start += hop_size
+        last_window_size = actual_window_size
+        last_grain_length = grain_length
+        last_hop_size = hop_size
 
     original_region = slice(padding, padding + sample_count)
     original_weights = weight_sum[original_region]
     if np.any(original_weights <= 0):
         raise ValueError(
             "the chosen settings leave output samples uncovered: "
-            f"window={window_description}, window_size={window_size}, "
+            f"window={window_description}, desired_window_size="
+            f"{desired_window_size}, actual_window_size={last_window_size}, "
             f"overlap={overlap:g}, tone_multiplier={tone_multiplier:g}, "
-            f"grain_length/window_size={grain_length / window_size:g}, "
-            f"grain_hop/grain_length={hop_size / grain_length:g}. "
+            f"grain_length/actual_window_size="
+            f"{last_grain_length / last_window_size:g}, "
+            f"grain_hop/grain_length={last_hop_size / last_grain_length:g}. "
             "For Hann, use overlap > 0 so grain_hop/grain_length < 1; "
             "otherwise choose a window with nonzero values where the grains meet",
         )
