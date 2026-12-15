@@ -16,41 +16,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from enum import Enum
 from typing import Callable, Sequence, TypeAlias
 
 import numpy as np
+from constants import *
 
 WindowSpec: TypeAlias = str | tuple | np.ndarray
 AmplitudeFunction: TypeAlias = Callable[[np.ndarray], np.ndarray]
-
-
-class ToneMode(Enum):
-    """Choose how ``tone_value_change`` is interpreted by ``change_tone``."""
-
-    MULTIPLIER = "multiplier"
-    HALF_TONES_NUMBER = "half_tones_number"
-
-
-class AmplitudeMode(Enum):
-    """Built-in amplitude transformations for ``change_amplitude``."""
-
-    LINEAR = "linear"
-    LOGARITHMIC = "logarithmic"
-
-
-class AmplitudeRangeUnit(Enum):
-    """Units used for amplitude-range boundaries."""
-
-    ABSOLUTE = "absolute"
-    PERCENT_OF_RECORDING_PEAK = "percent_of_recording_peak"
-
-
-class TimeUnit(Enum):
-    """Units used for time-range boundaries."""
-
-    SAMPLES = "samples"
-    SECONDS = "seconds"
 
 
 @dataclass(frozen=True)
@@ -70,7 +42,7 @@ class AmplitudeRange:
 
     minimum: float
     maximum: float
-    unit: AmplitudeRangeUnit = AmplitudeRangeUnit.ABSOLUTE
+    unit: AmplitudeRangeUnit = DEFAULT_AMPLITUDE_RANGE_UNIT
 
 
 @dataclass(frozen=True)
@@ -105,7 +77,7 @@ class TimeRange:
 
     start: float
     end: float
-    unit: TimeUnit = TimeUnit.SAMPLES
+    unit: TimeUnit = DEFAULT_TIME_UNIT
 
 
 @dataclass(frozen=True)
@@ -133,23 +105,23 @@ class AmplitudeRule:
         SciPy FIR-design window used when a frequency range is set.
     """
 
-    mode: AmplitudeMode = AmplitudeMode.LOGARITHMIC
-    amount: float = 1.0
-    custom_function: AmplitudeFunction | None = None
+    mode: AmplitudeMode = DEFAULT_AMPLITUDE_MODE
+    amount: float = DEFAULT_AMPLITUDE_AMOUNT
+    custom_function: AmplitudeFunction | None = DEFAULT_AMPLITUDE_FUNCTION
     amplitude_range: AmplitudeRange | None = None
     frequency_range: FrequencyRange | None = None
     time_range: TimeRange | None = None
-    exclude_frequency_range: bool = False
-    filter_window: WindowSpec = "hann"
+    exclude_frequency_range: bool = DEFAULT_EXCLUDE_FREQUENCY_RANGE
+    filter_window: WindowSpec = DEFAULT_FILTER_WINDOW_TYPE
 
 
 def change_tone(
     record: np.ndarray,
-    tone_value_change: float = 0,
-    tone_mode: ToneMode = ToneMode.HALF_TONES_NUMBER,
-    window_size: int = 2048,
-    window: WindowSpec = "hann",
-    overlap: float = 0.75,
+    tone_value_change: float = DEFAULT_TONE_VALUE_CHANGE,
+    tone_mode: ToneMode = DEFAULT_TONE_MODE,
+    window_size: int = DEFAULT_TONE_WINDOW_SIZE,
+    window: WindowSpec = DEFAULT_TONE_WINDOW_TYPE,
+    overlap: float = DEFAULT_TONE_OVERLAP,
 ) -> np.ndarray:
     """
     Change the pitch while keeping the recording's duration and sample count.
@@ -164,12 +136,12 @@ def change_tone(
         channels)``.
     tone_value_change - float
         Value interpreted according to ``tone_mode``; it must be positive in
-        multiplier mode and may be negative in half-tone mode if its
+        multiplier mode and may be negative in semitone mode if its
         conversion produces a representable multiplier.
     tone_mode - ToneMode
         ``ToneMode.MULTIPLIER`` uses ``tone_value_change`` directly;
-        ``ToneMode.HALF_TONES_NUMBER`` converts it to
-        ``2 ** (tone_value_change / 12)``.
+        ``ToneMode.SEMITONES_NUMBER`` converts it to
+        ``2 ** (tone_value_change / SEMITONES_PER_OCTAVE)``.
     window_size - int
         Number of samples in each processing window.
     window - WindowSpec
@@ -185,11 +157,11 @@ def change_tone(
     Notes
     -----
     By default, ``tone_value_change`` is 0 and ``tone_mode`` is
-    ``ToneMode.HALF_TONES_NUMBER``, so the pitch is unchanged.
+    ``ToneMode.SEMITONES_NUMBER``, so the pitch is unchanged.
     When the effective multiplier is above 1, it cannot exceed the recording's
     sample count divided by ``window_size``.
     In multiplier mode, values above 1 raise pitch and values below 1 lower
-    it; for example, 2.0 is one octave up. A half-tone number of 12 is one
+    it; for example, 2.0 is one octave up. A semitone number of 12 is one
     octave up, -12 is one octave down, and 0 leaves pitch unchanged.
     The function Fourier-resamples each windowed grain and overlap-adds the
     grains. Fourier resampling assumes each grain is periodic, which can affect
@@ -220,10 +192,10 @@ def change_tone(
 
 def change_speed(
     record: np.ndarray,
-    speed_multiplier: float = 1,
-    window_size: int = 2048,
-    window: WindowSpec = "hann",
-    overlap: float = 0.75,
+    speed_multiplier: float = DEFAULT_SPEED_MULTIPLIER,
+    window_size: int = DEFAULT_SPEED_WINDOW_SIZE,
+    window: WindowSpec = DEFAULT_SPEED_WINDOW_TYPE,
+    overlap: float = DEFAULT_SPEED_OVERLAP,
 ) -> np.ndarray:
     """
     Change playback speed while approximately preserving pitch.
@@ -291,8 +263,8 @@ def change_speed(
 def change_amplitude(
     record: np.ndarray,
     rules: Sequence[AmplitudeRule] | None = None,
-    filter_order: int = 129,
-    sample_rate: float | None = None,
+    filter_order: int = DEFAULT_FIR_FILTER_ORDER,
+    sample_rate: float | None = DEFAULT_SAMPLE_RATE,
 ) -> np.ndarray:
     """
     Apply ordered amplitude transformations to audio.
@@ -418,7 +390,7 @@ def _validate_amplitude_rules(
                     raise ValueError("absolute amplitude range minimum must be nonnegative")
             elif (
                 amplitude_range.minimum < 0
-                or amplitude_range.maximum > 100
+                or amplitude_range.maximum > PERCENTAGE_SCALE
             ):
                 raise ValueError("percentage amplitude bounds must be between 0 and 100")
 
@@ -483,9 +455,15 @@ def _validate_amplitude_rules(
             filter_order, (int, np.integer)
         ):
             raise TypeError("filter_order must be an odd integer")
-        if filter_order < 3 or filter_order % 2 == 0:
-            raise ValueError("filter_order must be an odd integer of at least 3")
-        nyquist = float(sample_rate) / 2.0
+        if (
+            filter_order < MINIMUM_FIR_FILTER_ORDER
+            or filter_order % 2 == 0
+        ):
+            raise ValueError(
+                "filter_order must be an odd integer of at least "
+                f"{MINIMUM_FIR_FILTER_ORDER}",
+            )
+        nyquist = float(sample_rate) / NYQUIST_FREQUENCY_DIVISOR
         for rule in rules:
             if rule.frequency_range is None:
                 continue
@@ -632,7 +610,7 @@ def _apply_amplitude_rule(
             percentages = (
                 np.zeros_like(magnitudes)
                 if recording_peak == 0
-                else magnitudes * (100.0 / recording_peak)
+                else magnitudes * (PERCENTAGE_SCALE / recording_peak)
             )
             mask &= (percentages >= amplitude_range.minimum) & (
                 percentages < amplitude_range.maximum
@@ -662,7 +640,8 @@ def _apply_amplitude_rule(
     if (
         rule.exclude_frequency_range
         and rule.frequency_range.low_hz == 0
-        and rule.frequency_range.high_hz == float(sample_rate) / 2.0
+        and rule.frequency_range.high_hz
+        == float(sample_rate) / NYQUIST_FREQUENCY_DIVISOR
     ):
         return samples.copy()
 
@@ -747,7 +726,7 @@ def _filter_frequency_range(
     except ImportError as exc:
         raise ImportError("Frequency rules require the 'scipy' package") from exc
 
-    nyquist = sample_rate / 2.0
+    nyquist = sample_rate / NYQUIST_FREQUENCY_DIVISOR
     low_hz, high_hz = frequency_range.low_hz, frequency_range.high_hz
     if low_hz == 0 and high_hz == nyquist:
         return np.zeros_like(samples) if exclude_frequency_range else samples.copy()
@@ -993,9 +972,9 @@ def _convert_tone_value_to_multiplier(
     Parameters
     ----------
     tone_value_change - float
-        Finite multiplier or half-tone number.
+        Finite multiplier or semitone number.
     tone_mode - ToneMode
-        Selects multiplier or half-tone-number interpretation.
+        Selects multiplier or semitone-number interpretation.
 
     Returns
     -------
@@ -1020,11 +999,14 @@ def _convert_tone_value_to_multiplier(
             )
     else:
         try:
-            multiplier = math.pow(2.0, value / 12.0)
+            multiplier = math.pow(
+                OCTAVE_FREQUENCY_RATIO,
+                value / SEMITONES_PER_OCTAVE,
+            )
         except OverflowError as exc:
-            raise ValueError("half-tone number is too large to represent") from exc
+            raise ValueError("semitone number is too large to represent") from exc
         if multiplier == 0:
-            raise ValueError("half-tone number is too small to represent")
+            raise ValueError("semitone number is too small to represent")
     return multiplier
 
 
@@ -1047,8 +1029,10 @@ def _validate_window_settings(window_size: int, overlap: float) -> None:
             window_size, (int, np.integer),
     ):
         raise TypeError("window_size must be an integer number of samples")
-    if window_size < 2:
-        raise ValueError("window_size must be at least 2 samples")
+    if window_size < MINIMUM_WINDOW_SIZE:
+        raise ValueError(
+            f"window_size must be at least {MINIMUM_WINDOW_SIZE} samples",
+        )
     if isinstance(overlap, (bool, np.bool_)) or not isinstance(
             overlap, (int, float, np.integer, np.floating),
     ):
@@ -1079,7 +1063,7 @@ def _convert_record_to_float(record: np.ndarray) -> np.ndarray:
         return record.astype(float_dtype) / full_scale
     if record.dtype.kind == "u":
         limits = np.iinfo(record.dtype)
-        midpoint = float(limits.max + 1) / 2.0
+        midpoint = float(limits.max + 1) / UNSIGNED_PCM_MIDPOINT_DIVISOR
         return (record.astype(float_dtype) - midpoint) / midpoint
     return record.astype(float_dtype, copy=False)
 

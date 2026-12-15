@@ -21,22 +21,14 @@ from pathlib import Path
 from typing import TypeAlias
 
 import numpy as np
+from constants import *
 
 AudioInput: TypeAlias = np.ndarray | list | str | Path | BinaryIO
 
-_SOUNDFILE_FORMATS = {"wav": "WAV", "flac": "FLAC", "ogg": "OGG", "oga": "OGG", "aiff": "AIFF", "aif": "AIFF", "au": "AU"}
-_FFMPEG_FORMATS = {
-    "mp3": "mp3",
-    "aac": "adts",
-    "m4a": "ipod",
-    "mp4": "ipod",
-    "opus": "opus",
-    "wma": "asf",
-}
-_FORMATS = {**_SOUNDFILE_FORMATS, **_FFMPEG_FORMATS}
-
-
-def read(record: AudioInput, change_to_1d_array: bool = True) -> np.ndarray:
+def read(
+    record: AudioInput,
+    change_to_1d_array: bool = DEFAULT_CHANGE_TO_1D_ARRAY,
+) -> np.ndarray:
     """Return an audio recording as a NumPy array.
 
     ``record`` may be an existing array, a rectangular list of samples, a
@@ -68,8 +60,8 @@ def read(record: AudioInput, change_to_1d_array: bool = True) -> np.ndarray:
             raise ValueError("record file object is closed")
         filename = getattr(record, "name", None)
         extension = Path(filename).suffix.lower().lstrip(".") if isinstance(filename, (str, Path)) else ""
-        if extension not in _FORMATS:
-            raise ValueError(f"File object's name must have a supported audio extension; supported: {', '.join(sorted(_FORMATS))}")
+        if extension not in AUDIO_FORMATS:
+            raise ValueError(f"File object's name must have a supported audio extension; supported: {', '.join(sorted(AUDIO_FORMATS))}")
         try:
             record.seek(0)
         except (OSError, ValueError) as exc:
@@ -92,14 +84,18 @@ def read(record: AudioInput, change_to_1d_array: bool = True) -> np.ndarray:
         raise ValueError(f"Audio path is not a file: {path}")
 
     extension = path.suffix.lower().lstrip(".")
-    if extension not in _FORMATS:
-        raise ValueError(f"Unsupported audio file extension {path.suffix!r}. Supported: {', '.join(sorted(_FORMATS))}")
+    if extension not in AUDIO_FORMATS:
+        raise ValueError(f"Unsupported audio file extension {path.suffix!r}. Supported: {', '.join(sorted(AUDIO_FORMATS))}")
 
-    if extension in _SOUNDFILE_FORMATS:
+    if extension in SOUNDFILE_FORMATS:
         try:
             import soundfile as sf
 
-            samples, _sample_rate = sf.read(path, dtype="float32", always_2d=False)
+            samples, _sample_rate = sf.read(
+                path,
+                dtype=DEFAULT_AUDIO_READ_DTYPE,
+                always_2d=False,
+            )
             return _maybe_combine_channels(samples, change_to_1d_array)
         except ImportError as exc:
             raise ImportError("Reading this format requires the 'soundfile' package") from exc
@@ -118,8 +114,8 @@ def read(record: AudioInput, change_to_1d_array: bool = True) -> np.ndarray:
 def write(
     record: np.ndarray,
     filepath: str | Path,
-    type: str | None = None,
-    change_to_1d_array: bool = True,
+    type: str | None = DEFAULT_AUDIO_FILE_TYPE,
+    change_to_1d_array: bool = DEFAULT_CHANGE_TO_1D_ARRAY,
 ) -> Path:
     """Write mono or multichannel samples to an audio file and return its path.
 
@@ -153,28 +149,33 @@ def write(
         extension = type.strip().lower().lstrip(".")
         if not extension:
             raise ValueError("type must not be empty; use a format such as 'wav' or 'mp3'")
-        if extension not in _FORMATS:
-            raise ValueError(f"Unsupported audio type {type!r}. Supported: {', '.join(sorted(_FORMATS))}")
+        if extension not in AUDIO_FORMATS:
+            raise ValueError(f"Unsupported audio type {type!r}. Supported: {', '.join(sorted(AUDIO_FORMATS))}")
         path = path.with_suffix(f".{extension}")
     else:
         extension = path.suffix.lower().lstrip(".")
         if not extension:
             raise ValueError("filepath must have an audio extension, or provide type")
-        if extension not in _FORMATS:
-            raise ValueError(f"Unsupported audio file extension {path.suffix!r}. Supported: {', '.join(sorted(_FORMATS))}")
+        if extension not in AUDIO_FORMATS:
+            raise ValueError(f"Unsupported audio file extension {path.suffix!r}. Supported: {', '.join(sorted(AUDIO_FORMATS))}")
 
     samples = _to_float_samples(record)
     samples = _maybe_combine_channels(samples, change_to_1d_array)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if extension in _SOUNDFILE_FORMATS:
+    if extension in SOUNDFILE_FORMATS:
         try:
             import soundfile as sf
 
-            sf.write(path, samples, 44100, format=_SOUNDFILE_FORMATS[extension])
+            sf.write(
+                path,
+                samples,
+                DEFAULT_OUTPUT_SAMPLE_RATE,
+                format=SOUNDFILE_FORMATS[extension],
+            )
         except ImportError as exc:
             raise ImportError("Writing this format requires the 'soundfile' package") from exc
     else:
-        _write_with_ffmpeg(samples, path, _FFMPEG_FORMATS[extension])
+        _write_with_ffmpeg(samples, path, FFMPEG_FORMATS[extension])
     return path
 
 
@@ -192,7 +193,7 @@ def _to_float_samples(samples: np.ndarray) -> np.ndarray:
         return samples.astype(np.float32) / float(max(abs(info.min), info.max + 1))
     if samples.dtype.kind == "u":
         info = np.iinfo(samples.dtype)
-        midpoint = float(info.max + 1) / 2.0
+        midpoint = float(info.max + 1) / UNSIGNED_PCM_MIDPOINT_DIVISOR
         return (samples.astype(np.float32) - midpoint) / midpoint
     return samples.astype(np.float32, copy=False)
 
@@ -229,12 +230,16 @@ def _read_with_ffmpeg(path: Path) -> np.ndarray:
 
 
 def _read_file_object(file_obj: BinaryIO, extension: str) -> np.ndarray:
-    if extension in _SOUNDFILE_FORMATS:
+    if extension in SOUNDFILE_FORMATS:
         try:
             import soundfile as sf
 
             try:
-                samples, _sample_rate = sf.read(file_obj, dtype="float32", always_2d=False)
+                samples, _sample_rate = sf.read(
+                    file_obj,
+                    dtype=DEFAULT_AUDIO_READ_DTYPE,
+                    always_2d=False,
+                )
                 return samples
             except Exception:
                 # Some builds may not decode a particular codec; try FFmpeg.
@@ -254,7 +259,7 @@ def _read_file_object_with_ffmpeg(file_obj: BinaryIO, extension: str) -> np.ndar
         ) from exc
     try:
         file_obj.seek(0)
-        audio = AudioSegment.from_file(file_obj, format=_FFMPEG_FORMATS.get(extension, extension))
+        audio = AudioSegment.from_file(file_obj, format=FFMPEG_FORMATS.get(extension, extension))
         raw = np.asarray(audio.get_array_of_samples())
         if audio.channels > 1:
             raw = raw.reshape((-1, audio.channels))
@@ -274,11 +279,18 @@ def _write_with_ffmpeg(record: np.ndarray, path: Path, output_format: str) -> No
         ) from exc
     samples = np.asarray(record, dtype=np.float32)
     # AudioSegment's raw PCM path expects signed 16-bit samples.
-    pcm = np.clip(samples, -1.0, 1.0)
-    pcm = (pcm * 32767).astype("<i2")
+    pcm = np.clip(
+        samples,
+        NORMALIZED_PCM_MINIMUM,
+        NORMALIZED_PCM_MAXIMUM,
+    )
+    pcm = (pcm * PCM16_MAX_AMPLITUDE).astype(PCM16_NUMPY_DTYPE)
     channels = 1 if pcm.ndim == 1 else pcm.shape[1]
     audio = AudioSegment(
-        data=pcm.tobytes(), sample_width=2, frame_rate=44100, channels=channels
+        data=pcm.tobytes(),
+        sample_width=DEFAULT_PCM_SAMPLE_WIDTH_BYTES,
+        frame_rate=DEFAULT_OUTPUT_SAMPLE_RATE,
+        channels=channels,
     )
     try:
         audio.export(path, format=output_format)
