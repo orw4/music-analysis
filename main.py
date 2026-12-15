@@ -19,13 +19,14 @@ violin_new_path = (
 )
 guitar_new_path = (r"C:\Users\or\Projects\music processing\test "
                    r"recordings\tone, speed, "
-                   r"amp changes\speed_0_5_guitar_asturias_00430638.mp3")
+                   r"amp changes\12_semitones_guitar_asturias_00430638.mp3")
 
 if __name__ == '__main__':
     print("start")
 
     record_guitar = read(guitar_path)
-    guitar_changed = change_speed(record_guitar, 0.5)
+    # guitar_changed = change_speed(record_guitar, 0.75)
+    guitar_changed = change_tone(record_guitar, 12)
     fig, ax = plt.subplots(1, 2, sharex=True, sharey=True)
     ax[0].specgram(
         record_guitar,

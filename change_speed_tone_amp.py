@@ -145,7 +145,8 @@ def change_tone(
     window_size - int
         Number of samples in each processing window.
     window - WindowSpec
-        SciPy window name or tuple, or a NumPy array of length ``window_size``; ``"rect"`` aliases SciPy's ``"boxcar"`` window.
+        SciPy window name or tuple, or a NumPy array of length ``window_size``;
+        ``"rect"`` aliases SciPy's ``"boxcar"`` window.
     overlap - float
         Fraction of overlap between 0 inclusive and 1 exclusive.
 
@@ -163,9 +164,11 @@ def change_tone(
     In multiplier mode, values above 1 raise pitch and values below 1 lower
     it; for example, 2.0 is one octave up. A semitone number of 12 is one
     octave up, -12 is one octave down, and 0 leaves pitch unchanged.
-    The function Fourier-resamples each windowed grain and overlap-adds the
-    grains. Fourier resampling assumes each grain is periodic, which can affect
-    grain edges. Defaults are a 2048-sample Hann window and 75% overlap.
+    Before processing each grain after the first, it searches nearby source
+    positions for the best correlation with the previous grain's overlap. It
+    Fourier-resamples each aligned, windowed grain and overlap-adds the result.
+    Fourier resampling assumes each grain is periodic, which can affect grain
+    edges. Defaults are a 2048-sample Hann window and 75% overlap.
     """
     _validate_record(record)
     multiplier = _convert_tone_value_to_multiplier(tone_value_change, tone_mode)
@@ -186,6 +189,14 @@ def change_tone(
         analysis_window,
         grain_length,
         hop_size,
+        _describe_window(window),
+        overlap,
+        multiplier,
+        (
+            _alignment_search_radius(window_size)
+            if multiplier != 1.0
+            else 0
+        ),
     )
     return shifted[:, 0] if was_mono else shifted
 
@@ -215,7 +226,9 @@ def change_speed(
         Number of samples in each processing window.
     window - WindowSpec
         SciPy window name or tuple, or a NumPy array of length ``window_size``;
-        ``"rect"`` aliases SciPy's ``"boxcar"`` window.
+        ``"rect"`` aliases SciPy's ``"boxcar"`` window, and
+        ``"padded_triangle"`` selects a triangular window with zero padding at
+        both ends.
     overlap - float
         Fraction of overlap between 0 inclusive and 1 exclusive.
 
@@ -232,9 +245,13 @@ def change_speed(
     the input by ``speed_multiplier`` times the output hop, then overlap-adds
     each grain at a fixed output hop. This keeps the pitch within each grain
     unchanged, though overlaps can produce audible artifacts, especially when
-    slowing down. When ``speed_multiplier`` is above 1, it cannot exceed the
-    recording's sample count divided by ``window_size``. Named windows require
-    SciPy.
+    slowing down. Before processing each grain after the first, the function
+    searches nearby source positions for the best correlation with the previous
+    grain's overlap. Expected input positions are spaced by
+    ``speed_multiplier`` times the output hop. When ``speed_multiplier`` is
+    above 1, it cannot exceed the recording's sample count divided by
+    ``window_size``. The shared default window is Hann. Other named windows
+    require SciPy.
     """
     _validate_record(record)
     speed = _validate_speed_multiplier(speed_multiplier)
@@ -256,6 +273,10 @@ def change_speed(
         output_length,
         synthesis_hop,
         analysis_hop,
+        _describe_window(window),
+        overlap,
+        _alignment_search_radius(window_size) if speed != 1.0 else 0,
+        speed,
     )
     return shifted[:, 0] if was_mono else shifted
 
@@ -359,7 +380,7 @@ def _validate_amplitude_rules(
         raise TypeError("each rule must be an AmplitudeRule")
 
     if sample_rate is not None and (
-        not _is_finite_real(sample_rate) or sample_rate <= 0
+            not _is_finite_real(sample_rate) or sample_rate <= 0
     ):
         raise ValueError("sample_rate must be finite and greater than 0")
 
@@ -367,7 +388,10 @@ def _validate_amplitude_rules(
     needs_sample_rate = False
     for rule in rules:
         _validate_amplitude_mode(rule.mode)
-        _validate_amplitude_function(rule.custom_function, "AmplitudeRule.custom_function")
+        _validate_amplitude_function(
+            rule.custom_function,
+            "AmplitudeRule.custom_function",
+        )
         if rule.custom_function is None:
             _validate_amplitude_amount(rule.amount, rule.mode, "AmplitudeRule.amount")
         if not isinstance(rule.exclude_frequency_range, (bool, np.bool_)):
@@ -378,7 +402,7 @@ def _validate_amplitude_rules(
             if not isinstance(amplitude_range, AmplitudeRange):
                 raise TypeError("amplitude_range must be an AmplitudeRange or None")
             if not _is_finite_real(amplitude_range.minimum) or not _is_finite_real(
-                amplitude_range.maximum
+                    amplitude_range.maximum,
             ):
                 raise ValueError("amplitude range boundaries must be finite numbers")
             if amplitude_range.maximum <= amplitude_range.minimum:
@@ -387,25 +411,29 @@ def _validate_amplitude_rules(
                 raise TypeError("amplitude range unit must be an AmplitudeRangeUnit")
             if amplitude_range.unit is AmplitudeRangeUnit.ABSOLUTE:
                 if amplitude_range.minimum < 0:
-                    raise ValueError("absolute amplitude range minimum must be nonnegative")
+                    raise ValueError(
+                        "absolute amplitude range minimum must be nonnegative",
+                    )
             elif (
-                amplitude_range.minimum < 0
-                or amplitude_range.maximum > PERCENTAGE_SCALE
+                    amplitude_range.minimum < 0
+                    or amplitude_range.maximum > PERCENTAGE_SCALE
             ):
-                raise ValueError("percentage amplitude bounds must be between 0 and 100")
+                raise ValueError(
+                    "percentage amplitude bounds must be between 0 and 100",
+                )
 
         if rule.frequency_range is not None:
             frequency_range = rule.frequency_range
             if not isinstance(frequency_range, FrequencyRange):
                 raise TypeError("frequency_range must be a FrequencyRange or None")
             if (
-                not _is_finite_real(frequency_range.low_hz)
-                or not _is_finite_real(frequency_range.high_hz)
+                    not _is_finite_real(frequency_range.low_hz)
+                    or not _is_finite_real(frequency_range.high_hz)
             ):
                 raise ValueError("frequency bounds must be finite numbers")
             if (
-                frequency_range.low_hz < 0
-                or frequency_range.high_hz <= frequency_range.low_hz
+                    frequency_range.low_hz < 0
+                    or frequency_range.high_hz <= frequency_range.low_hz
             ):
                 raise ValueError("frequency range must satisfy 0 <= low_hz < high_hz")
             has_frequency_rule = True
@@ -422,16 +450,24 @@ def _validate_amplitude_rules(
             if not isinstance(time_range.unit, TimeUnit):
                 raise TypeError("time range unit must be a TimeUnit")
             if not _is_finite_real(time_range.start) or not _is_finite_real(
-                time_range.end
+                    time_range.end,
             ):
                 raise ValueError("time range boundaries must be finite numbers")
             if time_range.start < 0 or time_range.end <= time_range.start:
-                raise ValueError("time range must start at or after 0 and have positive length")
+                raise ValueError(
+                    "time range must start at or after 0 and have positive length",
+                )
             if time_range.unit is TimeUnit.SAMPLES:
-                if not float(time_range.start).is_integer() or not float(time_range.end).is_integer():
-                    raise ValueError("sample-based time range boundaries must be integers")
+                if not float(time_range.start).is_integer() or not float(
+                        time_range.end,
+                ).is_integer():
+                    raise ValueError(
+                        "sample-based time range boundaries must be integers",
+                    )
                 if time_range.end > sample_count:
-                    raise ValueError("sample-based time range must be within the recording")
+                    raise ValueError(
+                        "sample-based time range must be within the recording",
+                    )
             else:
                 needs_sample_rate = True
                 if sample_rate is not None:
@@ -440,7 +476,7 @@ def _validate_amplitude_rules(
                             "seconds-based time range must be within the recording",
                         )
                     if round(time_range.start * sample_rate) >= round(
-                        time_range.end * sample_rate
+                            time_range.end * sample_rate,
                     ):
                         raise ValueError(
                             "seconds-based time range must include at least one sample",
@@ -452,12 +488,12 @@ def _validate_amplitude_rules(
         )
     if has_frequency_rule:
         if isinstance(filter_order, (bool, np.bool_)) or not isinstance(
-            filter_order, (int, np.integer)
+                filter_order, (int, np.integer),
         ):
             raise TypeError("filter_order must be an odd integer")
         if (
-            filter_order < MINIMUM_FIR_FILTER_ORDER
-            or filter_order % 2 == 0
+                filter_order < MINIMUM_FIR_FILTER_ORDER
+                or filter_order % 2 == 0
         ):
             raise ValueError(
                 "filter_order must be an odd integer of at least "
@@ -472,11 +508,15 @@ def _validate_amplitude_rules(
                 rule.frequency_range.high_hz,
             )
             if high_hz > nyquist:
-                raise ValueError("frequency range must not exceed the Nyquist frequency")
+                raise ValueError(
+                    "frequency range must not exceed the Nyquist frequency",
+                )
             if low_hz == 0 and high_hz == nyquist:
                 continue
             if not isinstance(rule.filter_window, (str, tuple, np.ndarray)):
-                raise TypeError("filter_window must be a SciPy window name, tuple, or array")
+                raise TypeError(
+                    "filter_window must be a SciPy window name, tuple, or array",
+                )
 
 
 def _validate_amplitude_mode(mode: AmplitudeMode) -> None:
@@ -518,7 +558,7 @@ def _validate_amplitude_amount(
         No value is returned; invalid amounts raise an exception.
     """
     if isinstance(amount, (bool, np.bool_)) or not isinstance(
-        amount, (int, float, np.integer, np.floating),
+            amount, (int, float, np.integer, np.floating),
     ):
         raise TypeError(f"{parameter_name} must be a real number")
     value = float(amount)
@@ -568,9 +608,9 @@ def _is_finite_real(value: object) -> bool:
         True when the value is a finite real number and False otherwise.
     """
     return (
-        not isinstance(value, (bool, np.bool_))
-        and isinstance(value, (int, float, np.integer, np.floating))
-        and bool(np.isfinite(value))
+            not isinstance(value, (bool, np.bool_))
+            and isinstance(value, (int, float, np.integer, np.floating))
+            and bool(np.isfinite(value))
     )
 
 
@@ -613,7 +653,7 @@ def _apply_amplitude_rule(
                 else magnitudes * (PERCENTAGE_SCALE / recording_peak)
             )
             mask &= (percentages >= amplitude_range.minimum) & (
-                percentages < amplitude_range.maximum
+                    percentages < amplitude_range.maximum
             )
         else:
             lower = amplitude_range.minimum
@@ -638,10 +678,10 @@ def _apply_amplitude_rule(
         return result
 
     if (
-        rule.exclude_frequency_range
-        and rule.frequency_range.low_hz == 0
-        and rule.frequency_range.high_hz
-        == float(sample_rate) / NYQUIST_FREQUENCY_DIVISOR
+            rule.exclude_frequency_range
+            and rule.frequency_range.low_hz == 0
+            and rule.frequency_range.high_hz
+            == float(sample_rate) / NYQUIST_FREQUENCY_DIVISOR
     ):
         return samples.copy()
 
@@ -677,7 +717,9 @@ def _transform_rule(samples: np.ndarray, rule: AmplitudeRule) -> np.ndarray:
     if rule.custom_function is not None:
         transformed = np.asarray(rule.custom_function(samples.copy()))
         if transformed.shape != samples.shape:
-            raise ValueError("custom_function must return an array with the input shape")
+            raise ValueError(
+                "custom_function must return an array with the input shape",
+            )
         if transformed.dtype.kind not in "iuf" or not np.all(np.isfinite(transformed)):
             raise ValueError("custom_function must return finite real sample values")
         return transformed.astype(samples.dtype, copy=False)
@@ -742,7 +784,14 @@ def _filter_frequency_range(
     elif high_hz == nyquist:
         components.append((low_hz, False))
     else:
-        coefficients = _design_fir(filter_order, [low_hz, high_hz], "bandpass", window, sample_rate, firwin)
+        coefficients = _design_fir(
+            filter_order,
+            [low_hz, high_hz],
+            "bandpass",
+            window,
+            sample_rate,
+            firwin,
+        )
         return _convolve_channels(samples, coefficients, fftconvolve)
 
     filtered = np.zeros_like(samples)
@@ -826,8 +875,9 @@ def _convolve_channels(
         [
             fftconvolve(samples[:, channel], coefficients, mode="same")
             for channel in range(samples.shape[1])
-        ]
+        ],
     )
+
 
 def _validate_speed_multiplier(speed_multiplier: float) -> float:
     """Validate and convert a playback speed multiplier.
@@ -887,9 +937,13 @@ def _overlap_add_time_scaled_grains(
     output_length: int,
     synthesis_hop: int,
     analysis_hop: float,
+    window_description: str,
+    overlap: float,
+    alignment_search_radius: int,
+    speed_multiplier: float,
 ) -> np.ndarray:
     """
-    Build a time-scaled signal from fixed-position, unresampled grains.
+    Build a time-scaled signal from aligned, unresampled grains.
 
     Parameters
     ----------
@@ -902,7 +956,15 @@ def _overlap_add_time_scaled_grains(
     synthesis_hop - int
         Distance in output samples between consecutive grains.
     analysis_hop - float
-        Distance in input samples between consecutive grains.
+        Average distance in input samples between output grain placements.
+    window_description - str
+        Readable description of the selected window.
+    overlap - float
+        Requested fraction of overlap between consecutive output grains.
+    alignment_search_radius - int
+        Maximum number of nearby input samples to search on either side.
+    speed_multiplier - float
+        Ratio of input hop to output hop.
 
     Returns
     -------
@@ -917,6 +979,8 @@ def _overlap_add_time_scaled_grains(
     weight_sum = np.zeros(output_length + 2 * padding, dtype=record.dtype)
     timeline_start = padding
     frame_index = 0
+    previous_frame = None
+    previous_input_start = None
 
     while True:
         output_start = frame_index * synthesis_hop - window_size // 2
@@ -924,7 +988,23 @@ def _overlap_add_time_scaled_grains(
             break
         padded_output_start = timeline_start + output_start
         expected_input_start = round(frame_index * analysis_hop) - window_size // 2
-        frame = _extract_padded_frame(record, expected_input_start, window_size)
+        comparison_length = max(0, window_size - synthesis_hop)
+        input_start = expected_input_start
+        fractional_shift = 0.0
+        if previous_frame is not None and comparison_length > 1:
+            input_start, fractional_shift = _find_best_input_alignment(
+                record,
+                previous_frame,
+                expected_input_start,
+                previous_input_start,
+                comparison_length,
+                alignment_search_radius,
+            )
+        frame = _extract_padded_frame(record, input_start, window_size)
+        if fractional_shift:
+            frame = _fourier_shift_frame(frame, -fractional_shift)
+        previous_frame = frame
+        previous_input_start = input_start
         output_slice = slice(padded_output_start, padded_output_start + window_size)
         output[output_slice] += frame * window[:, np.newaxis]
         weight_sum[output_slice] += window ** 2
@@ -932,10 +1012,17 @@ def _overlap_add_time_scaled_grains(
 
     output_region = slice(timeline_start, timeline_start + output_length)
     weights = weight_sum[output_region]
-    result = np.zeros((output_length, channel_count), dtype=record.dtype)
-    covered = weights > np.finfo(weights.dtype).eps
-    result[covered] = output[output_region][covered] / weights[covered, np.newaxis]
-    return result
+    if np.any(weights <= np.finfo(weights.dtype).eps):
+        raise ValueError(
+            "the chosen settings leave output samples uncovered: "
+            f"window={window_description}, window_size={window_size}, "
+            f"overlap={overlap:g}, speed_multiplier={speed_multiplier:g}, "
+            f"analysis_hop/synthesis_hop={analysis_hop / synthesis_hop:g}, "
+            f"synthesis_hop/window_size={synthesis_hop / window_size:g}. "
+            "For Hann, use overlap > 0 so synthesis_hop/window_size < 1; "
+            "otherwise choose a window with nonzero values where the grains meet",
+        )
+    return output[output_region] / weights[:, np.newaxis]
 
 
 def _validate_record(record: np.ndarray) -> None:
@@ -984,7 +1071,7 @@ def _convert_tone_value_to_multiplier(
     if not isinstance(tone_mode, ToneMode):
         raise TypeError("tone_mode must be a ToneMode enum value")
     if isinstance(tone_value_change, (bool, np.bool_)) or not isinstance(
-        tone_value_change, (int, float, np.integer, np.floating),
+            tone_value_change, (int, float, np.integer, np.floating),
     ):
         raise TypeError("tone_value_change must be a real number")
     value = float(tone_value_change)
@@ -1079,7 +1166,8 @@ def _make_window(
     Parameters
     ----------
     window - WindowSpec
-        SciPy window name or tuple, or a one-dimensional NumPy window array.
+        SciPy window name or tuple, a one-dimensional NumPy window array, or
+        the project-specific ``"padded_triangle"`` window.
     window_size - int
         Required number of window samples.
     dtype - np.dtype
@@ -1090,7 +1178,20 @@ def _make_window(
     np.ndarray
         Finite, nonzero window values shaped ``(window_size,)``.
     """
-    if isinstance(window, np.ndarray):
+    if isinstance(window, str) and window == PADDED_TRIANGLE_WINDOW_NAME:
+        padding = max(
+            1,
+            round(window_size * TRIANGLE_WINDOW_PADDING_FRACTION),
+        )
+        active_length = window_size - 2 * padding
+        if active_length < 1:
+            raise ValueError(
+                "padded_triangle requires a window_size of at least 3 samples",
+            )
+        triangle_positions = np.linspace(-1.0, 1.0, active_length + 2)[1:-1]
+        values = np.zeros(window_size, dtype=dtype)
+        values[padding:padding + active_length] = 1.0 - np.abs(triangle_positions)
+    elif isinstance(window, np.ndarray):
         if window.ndim != 1:
             raise ValueError("a NumPy window must be one-dimensional")
         if len(window) != window_size:
@@ -1146,11 +1247,199 @@ def _calculate_hop_size(window_size: int, grain_length: int, overlap: float) -> 
     return max(1, int(shortest_grain * (1.0 - float(overlap))))
 
 
+def _describe_window(window: WindowSpec) -> str:
+    """Describe a selected window without printing an entire window array.
+
+    Parameters
+    ----------
+    window - WindowSpec
+        Selected window name, tuple, or NumPy array.
+
+    Returns
+    -------
+    str
+        Readable window name or array length.
+    """
+    if isinstance(window, np.ndarray):
+        return f"NumPy array (length {len(window)})"
+    return repr(window)
+
+
+def _alignment_search_radius(window_size: int) -> int:
+    """Calculate the local source-position search radius.
+
+    Returns
+    -------
+    int
+        Search radius in samples on either side of an expected frame start.
+    """
+    return max(
+        1,
+        round(window_size * DEFAULT_ALIGNMENT_SEARCH_RANGE_FRACTION),
+    )
+
+
+def _find_best_input_alignment(
+    record: np.ndarray,
+    previous_frame: np.ndarray,
+    expected_start: int,
+    previous_start: int,
+    comparison_length: int,
+    search_radius: int,
+) -> tuple[int, float]:
+    """Choose the nearby input start with the strongest normalized correlation.
+
+    Parameters
+    ----------
+    record - np.ndarray
+        Source audio shaped ``(samples, channels)``.
+    previous_frame - np.ndarray
+        Previously selected source frame shaped ``(window_size, channels)``.
+    expected_start - int
+        Expected source position for the next frame.
+    previous_start - int
+        Source position selected for the previous frame.
+    comparison_length - int
+        Number of overlapping samples used in the correlation.
+    search_radius - int
+        Maximum integer offset to examine in samples.
+
+    Returns
+    -------
+    tuple[int, float]
+        Selected integer source start and fractional-sample offset.
+
+    Notes
+    -----
+    SciPy computes normalized correlations for the candidate positions. A
+    parabolic interpolation around the best integer shift estimates a
+    fractional-sample offset for the Fourier phase-shift step.
+    """
+    if comparison_length <= 1:
+        return max(expected_start, previous_start), 0.0
+
+    lowest_shift = max(-search_radius, previous_start - expected_start)
+    highest_shift = search_radius
+    if lowest_shift > highest_shift:
+        return max(expected_start, previous_start), 0.0
+
+    context_start = expected_start + lowest_shift
+    context_length = highest_shift - lowest_shift + comparison_length
+    context = _extract_padded_frame(record, context_start, context_length)
+    reference = previous_frame[-comparison_length:].astype(np.float64)
+    reference -= np.mean(reference, axis=0, keepdims=True)
+    reference_energy = np.sum(reference ** 2)
+    if reference_energy <= np.finfo(np.float64).tiny:
+        return max(expected_start, previous_start), 0.0
+
+    from scipy.signal import correlate
+
+    context = context.astype(np.float64)
+    correlation = np.zeros(highest_shift - lowest_shift + 1, dtype=np.float64)
+    candidate_sum = np.zeros_like(correlation)
+    candidate_square_sum = np.zeros_like(correlation)
+    ones = np.ones(comparison_length, dtype=np.float64)
+
+    for channel in range(record.shape[1]):
+        channel_samples = context[:, channel]
+        channel_reference = reference[:, channel]
+        correlation += correlate(
+            channel_samples,
+            channel_reference,
+            mode="valid",
+            method="fft",
+        )
+        candidate_sum += correlate(
+            channel_samples,
+            ones,
+            mode="valid",
+            method="fft",
+        )
+        candidate_square_sum += correlate(
+            channel_samples ** 2,
+            ones,
+            mode="valid",
+            method="fft",
+        )
+
+    candidate_energy = candidate_square_sum - candidate_sum ** 2 / comparison_length
+    scores = np.full_like(correlation, -np.inf)
+    valid = candidate_energy > np.finfo(np.float64).tiny
+    scores[valid] = correlation[valid] / np.sqrt(
+        reference_energy * candidate_energy[valid],
+    )
+    if not np.any(np.isfinite(scores)):
+        return max(expected_start, previous_start), 0.0
+
+    best_index = int(np.argmax(scores))
+    fractional_offset = 0.0
+    if 0 < best_index < len(scores) - 1:
+        left, center, right = scores[best_index - 1:best_index + 2]
+        denominator = left - 2.0 * center + right
+        if np.isfinite(denominator) and denominator < 0:
+            fractional_offset = float(
+                np.clip(0.5 * (left - right) / denominator, -0.5, 0.5),
+            )
+
+    return (
+        expected_start + lowest_shift + best_index,
+        fractional_offset,
+    )
+
+
+def _fourier_shift_frame(frame: np.ndarray, shift_samples: float) -> np.ndarray:
+    """Shift a frame fractionally while preserving its sample rate and length.
+
+    Parameters
+    ----------
+    frame - np.ndarray
+        Audio frame shaped ``(samples, channels)``.
+    shift_samples - float
+        Time shift in samples; positive values delay the frame.
+
+    Returns
+    -------
+    np.ndarray
+        Fractionally shifted frame with the same shape and dtype as ``frame``.
+
+    Zero-padding around the frame reduces the circular wraparound that a
+    phase shift would otherwise create. The shift is applied by multiplying
+    its Fourier transform by the corresponding complex phase ramp.
+    """
+    from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
+
+    frame_length = len(frame)
+    fft_length = next_fast_len(3 * frame_length)
+    padding_before = (fft_length - frame_length) // 2
+    padded = np.zeros((fft_length, frame.shape[1]), dtype=frame.dtype)
+    padded[padding_before:padding_before + frame_length] = frame
+
+    spectrum = rfft(padded, axis=0)
+    frequencies = rfftfreq(fft_length, d=1.0)
+    phase_shift = np.exp(-2j * np.pi * frequencies * shift_samples).astype(
+        spectrum.dtype,
+        copy=False,
+    )
+    shifted_padded = irfft(
+        spectrum * phase_shift[:, np.newaxis],
+        n=fft_length,
+        axis=0,
+    )
+    return shifted_padded[padding_before:padding_before + frame_length].astype(
+        frame.dtype,
+        copy=False,
+    )
+
+
 def _overlap_add_grains(
     record: np.ndarray,
     analysis_window: np.ndarray,
     grain_length: int,
     hop_size: int,
+    window_description: str,
+    overlap: float,
+    tone_multiplier: float,
+    alignment_search_radius: int,
 ) -> np.ndarray:
     """
     Resample, center, overlap, and normalize windowed grains.
@@ -1165,6 +1454,14 @@ def _overlap_add_grains(
         Number of samples in each resampled grain.
     hop_size - int
         Distance in samples between consecutive input grains.
+    window_description - str
+        Readable description of the selected window.
+    overlap - float
+        Requested fraction of overlap between consecutive grains.
+    tone_multiplier - float
+        Effective pitch multiplier.
+    alignment_search_radius - int
+        Maximum number of nearby input samples to search on either side.
 
     Returns
     -------
@@ -1183,9 +1480,27 @@ def _overlap_add_grains(
     synthesis_window = _fft_resample(analysis_window, grain_length)
     first_start = -(window_size // 2)
     stop_start = sample_count + window_size // 2 + 1
+    previous_frame = None
+    previous_input_start = None
 
     for frame_start in range(first_start, stop_start, hop_size):
-        frame = _extract_padded_frame(record, frame_start, window_size)
+        input_start = frame_start
+        fractional_shift = 0.0
+        comparison_length = max(0, window_size - hop_size)
+        if previous_frame is not None and comparison_length > 1:
+            input_start, fractional_shift = _find_best_input_alignment(
+                record,
+                previous_frame,
+                frame_start,
+                previous_input_start,
+                comparison_length,
+                alignment_search_radius,
+            )
+        frame = _extract_padded_frame(record, input_start, window_size)
+        if fractional_shift:
+            frame = _fourier_shift_frame(frame, -fractional_shift)
+        previous_frame = frame
+        previous_input_start = input_start
         windowed_frame = frame * analysis_window[:, np.newaxis]
         shifted_frame = _fft_resample(windowed_frame, grain_length)
 
@@ -1205,8 +1520,13 @@ def _overlap_add_grains(
     original_weights = weight_sum[original_region]
     if np.any(original_weights <= 0):
         raise ValueError(
-            "the chosen window and overlap leave samples uncovered; "
-            "use a window with nonzero values across its length or increase overlap",
+            "the chosen settings leave output samples uncovered: "
+            f"window={window_description}, window_size={window_size}, "
+            f"overlap={overlap:g}, tone_multiplier={tone_multiplier:g}, "
+            f"grain_length/window_size={grain_length / window_size:g}, "
+            f"grain_hop/grain_length={hop_size / grain_length:g}. "
+            "For Hann, use overlap > 0 so grain_hop/grain_length < 1; "
+            "otherwise choose a window with nonzero values where the grains meet",
         )
 
     # Trim the assembled signal at the boundaries to restore the input length.
