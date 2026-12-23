@@ -1,84 +1,101 @@
 # Instrument analysis GUI
 
-Start the interface from this project’s Python environment with:
+Start it from the project interpreter:
 
 ```text
 python instrument_analysis_gui.py
 ```
 
-It uses Tkinter from Python’s standard library and the project’s NumPy,
-SciPy, and Matplotlib packages. Opening the audio formats supported by
-`read_write.py` also needs the same decoder packages as that module: typically
-`soundfile` for WAV/FLAC/OGG/AIFF, and `pydub` plus FFmpeg for MP3 and other
-FFmpeg formats. On Python 3.13 or newer, `pydub` may also need `audioop-lts`.
-The GUI reads sample-rate metadata from SoundFile or FFprobe (included with
-FFmpeg); pydub is a final fallback.
+The application uses Tkinter, NumPy, SciPy, and Matplotlib. Tkinter is included
+with the Windows Python installer. Reading files needs the audio decoder
+packages used by `read_write.py`: `soundfile` for common WAV/FLAC/OGG/AIFF
+files and `pydub` plus FFmpeg for MP3/AAC/M4A/Opus/WMA. On Python 3.13 or newer,
+`pydub` may need `audioop-lts`. FFprobe (distributed with FFmpeg) supplies sample
+rate metadata for formats SoundFile cannot inspect. Windows playback uses the
+built-in `winsound`; other systems need `sounddevice`.
 
-## Workspace
+## Workspace and displays
 
-- **Open recordings** adds multiple files to the collection. Select one or more
-  files inside a display’s recording list to compare them on the same axes.
-- **New display** adds another independently configurable panel. Use its up
-  and down buttons to change display order. Each panel has its own plot type,
-  FFT length, overlap, window, power exponent, and color map. Colors can show
-  amplitude, frequency, time, or either coordinate modulo a chosen positive
-  number; modulo views also wrap the matching axis labels.
-- Plot types include spectrogram, Welch power spectrum, real and imaginary
-  Fourier spectrum, real waveform, analytic-signal amplitude envelope (AM),
-  unwrapped phase, instantaneous frequency, frequency difference, and
-  correlation.
-- Drag over a time plot or spectrogram to select a time range. **Selection →
-  plot** creates a new recording from that part; **Correlate selection** can
-  first change its semitone pitch, amplitude, and frequency offset, then
-  correlate it with the selected recording.
-- **Filter selected** applies a Butterworth low-pass, high-pass, or band-pass
-  filter and adds the filtered result as a new recording. **Transform copy**
-  makes a pitch, speed, or amplitude changed copy using the project functions.
-- **Derived field** evaluates a restricted arithmetic expression on the first
-  two selected recordings. For example, `a + b` creates the requested combined
-  sample field. Inputs are aligned from sample zero and truncated to the
-  shorter recording. Supported NumPy calls include `np.abs`, `np.sqrt`,
-  `np.log`, `np.log10`, `np.exp`, `np.sin`, `np.cos`, `np.maximum`, and
-  `np.minimum`.
-- **Add grid** divides the visible axes into movable cells; drag a guide to
-  reposition it and check **Freeze grid** to stop moving guides. Matplotlib’s
-  navigation toolbar supports zooming and panning. The toolbar grid is separate
-  from the movable guides.
-- Press **M** to add a vertical marker at the center of the current view. If
-  **Keep marks with recording** is checked, the marker is stored with selected
-  recordings for that display type. Press **P** to hide/show marks on the
-  current display. Coordinate labels show the marker’s x and y values.
-- **Draw on screen** lets you click to add coordinate annotations and draw
-  straight segments. Endpoint coordinates and their Δx/Δy appear in the status
-  line. Screen drawings stay visible until the display is replotted.
+- Opening recordings makes a spectrogram window for each one immediately. Two
+  recordings open as separate windows tiled vertically.
+- Plot windows can be moved and resized with the operating system, maximized,
+  closed, tiled vertically or horizontally, or restored to a default layout.
+  Closing the last plot asks for confirmation; the main window remains open.
+- Changing the plot type redraws it immediately. Use Matplotlib's toolbar for
+  pan and zoom. **Fit initial** restores the useful opening view; **Reset zoom**
+  shows the whole recording. Spectrogram values are capped and cached for
+  responsive display while the recording array stays full resolution.
+- Select one or two recordings in the main list and choose **Open plot** to
+  create independent views. Use **Ctrl+plus/minus** for larger/smaller UI text.
 
-## Shortcuts
+## Plot and selection types
 
-Open **Shortcuts** or press F1 to search shortcuts by action or key. Double
-click a row (or select it and choose Edit) to change its key. Changes are saved
-to `instrument_gui_shortcuts.json`; restart the interface for changed bindings
-to take effect. Edit that JSON file directly to customize shortcuts before
-starting the GUI.
+Plot types are a dB magnitude spectrogram, one-sided Welch power spectrum in
+dB/Hz, real and imaginary FFT coefficients, real waveform, amplitude envelope,
+wrapped phase, unwrapped phase, instantaneous frequency, frequency difference,
+and correlation. The correlation graph plots cross-correlation versus lag; the
+largest peak estimates the alignment and its x coordinate is the likely delay
+in seconds.
 
-| Action | Default shortcut |
-| --- | --- |
-| Open recordings | Ctrl+O |
-| New display | Ctrl+N |
-| Close last display | Ctrl+W |
-| Plot current display | Ctrl+Shift+P |
-| Add marker | M |
-| Toggle marker visibility | P |
-| Move last display up/down | Alt+Up / Alt+Down |
-| Draw on screen | L |
-| Correlate selected range | Ctrl+R |
-| Search shortcuts | Ctrl+K |
-| Show shortcut help | F1 |
+Drag across a time plot to select a time interval, across a spectrum to select
+a frequency band, or draw a rectangle on a spectrogram to select both time and
+frequency. **Filter** uses a selected frequency interval as initial cutoffs and
+shows draggable cutoff handles. It adds the filtered copy as a new recording.
+Filtering uses the complete recording before cropping so selection boundaries
+do not become filter start edges.
 
-## Notes
+**Play range** plays the selected time interval. When a spectrogram rectangle
+or frequency range is selected, it filters to that band first. You can then
+choose whether to run tone, speed, and amplitude functions before playback.
+**Play selected** in the main window accepts one or two recordings and asks for
+separate time intervals, an optional filter, and optional transforms. Two clips
+are aligned at the starts of their selected ranges, summed, and padded with
+silence to match the longer clip. Windows mixes are normalized when needed to
+avoid clipping. **Stop audio** interrupts the
+active playback. A frequency value can be typed in **Mix frequency**; a
+frequency selection or a phase-plot time interval supplies a suggested value.
+Mixing creates a new recording and opens wrapped and unwrapped phase views.
+Clicking a spectrum also provides an exact frequency value for mixing.
 
-The GUI displays audio as mono for analysis by averaging channels; transformed
-and saved recordings retain their channels when the underlying operation does.
-`read_write.read()` returns samples but not their sample rate, so this GUI
-obtains the rate separately from file metadata. Derived recordings use the
-first selected recording’s sample rate. FFT-based frequency estimates and
-filter settings depend on that metadata being available.
+## Derived fields and drawings
+
+**Derived field** opens a multiline Python editor. Set a field name and write
+code that uses `recordings` (a dictionary from selected display names to
+`Recording` objects) and `np`; assign the final one- or two-dimensional finite
+real array to `result`. Single or multiple recordings are available. Example:
+
+```python
+guitar = recordings["guitar.wav"].mono
+violin = recordings["violin.wav"].mono
+length = min(len(guitar), len(violin))
+result = guitar[:length] + violin[:length]
+```
+
+The sample rate is assigned from the first selected recording. Choose whether
+aligned mono arrays require the same rate and length, truncate to shortest,
+pad with zeros, or resample to the first rate and truncate. Code runs in the
+local application, so only use code you trust. Results are added to the
+recording list and shown immediately.
+
+Markers can be attached to a recording. Plot drawing includes Point, Line, and
+Brush modes, Stop/Escape, color and width, Data or Screen anchoring, Undo, and
+Clear. Correlation can compare a selected section to the whole recording. Use
+the Matplotlib toolbar for pan and zoom.
+
+## Modules
+
+- `instrument_analysis_gui.py` is the launcher.
+- `instrument_analysis_workspace.py` owns the collection, subwindows, tiling,
+  dialogs, playback, processing actions, and shortcut editor.
+- `gui_plot_view.py` draws one independent plot window and handles selections.
+- `gui_models.py` stores recordings and marker state.
+- `gui_audio_actions.py` contains filtering, transforms, correlation, and
+  frequency-mixing helpers.
+- `gui_theme.py` defines the shared dark palette and larger widget styling.
+- `GUI_RECREATION_GUIDE.md` describes the architecture and implementation
+  details for rebuilding the application.
+
+The current version uses independent native subwindows, not dockable panels.
+Window placement and size can be changed directly or through the tile and
+restore controls. Linked zoom/pan between windows, a persistent workspace
+layout, and richer derived-result previews are not implemented.
